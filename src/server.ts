@@ -175,14 +175,14 @@ async function handleOpenAI(req: Request): Promise<Response> {
     return Response.json({ error: { message: 'messages array is empty', type: 'invalid_request_error' } }, { status: 400 });
   }
 
-  const systemMsg = messages.find(m => m.role === 'system')?.content ?? '';
+  // Extract last user message for logging/signature, but pass full conversation to the router
   const userMsgs = messages.filter(m => m.role === 'user');
   const lastUser = userMsgs[userMsgs.length - 1]?.content ?? '';
-  const prompt = systemMsg ? `${systemMsg}\n\n${lastUser}` : lastUser;
+  const prompt = lastUser;
 
   const task = modelToTask(body.model ?? '');
-  console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Tokens mapped to task: ${task}`);
-  const opts: RouteOptions = {};
+  console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Task: ${task} | Messages: ${messages.length}`);
+  const opts: RouteOptions = { messages };
   if (body.max_tokens) opts.maxTokens = body.max_tokens;
 
   const apiKeys = readConfig().keys;
