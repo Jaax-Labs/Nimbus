@@ -15,11 +15,24 @@ import { readConfig, updateConfigSafe } from './config.js';
 
 export type TaskType = 'chat' | 'code';
 
+export interface ToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+export interface ProviderResponse {
+  content: string;
+  tool_calls?: ToolCall[];
+}
+
 export interface RouteOptions {
   maxTokens?: number;
   systemPrompt?: string;
   timeoutMs?: number;
   messages?: Array<{ role: string; content: string }>;
+  tools?: unknown[];
+  tool_choice?: unknown;
 }
 
 export interface ProviderTarget {
@@ -36,29 +49,31 @@ export interface ProviderTarget {
 // Groq keys come from GROQ_API_KEY, NIM from NIM_API_KEY, etc.
 // All provider API keys must be set in .env
 
-// Benchmark evidence for these choices:
-// - sambanova: DeepSeek-V3.2 3.6s, structured quality, good analyze fallback
-//              DeepSeek-R1-0528 7s+ and think-bleed, too slow for any task type
-// - triage:  Scout-17B 115ms, correct JSON priorities, no think-tag issues
-//            8B 552ms same quality, immediate fallback
-// - extract: GPT-OSS-120B 771ms best clean structured output, no think-tags
-//            Kimi-K2 1128ms best comprehension/insight, captures "why" not just "what"
-// - analyze: Groq Kimi-K2 1121ms, most specific+quantitative output, beats NIM Kimi-K2 (1305ms, generic)
-//            NIM Qwen3-235B bleeds thinking even in no-think mode + 8.5s — demoted to last resort
+// Benchmark evidence (Feb 21 2026, standardized TypeScript retry function):
+// Quality Tier 1: SambaNova DeepSeek-V3.2 (3.2s), Mistral codestral (4.2s),
+//                 Groq GPT-OSS-120B (1.5s), SambaNova GPT-OSS-120B (4.2s),
+//                 GitHub GPT-4.1-mini (1.7s)
+// Quality Tier 2: SambaNova DeepSeek-V3.1 (1.6s), Groq Scout-17B (1.2s),
+//                 Mistral small (1.8s), SambaNova DeepSeek-V3-0324 (1.5s)
+// Quality Tier 3: Cerebras llama3.1-8b (0.4s), SambaNova Qwen3-235B (3.8s)
+// Quality Tier 4: HF Llama-3.1-8B (broken), NIM Qwen3-235B (null content)
+//
+// Strategy: code = quality-first (best model fires first, longer stagger)
+//           chat = speed-first (fastest model fires first)
 const ROUTES: Record<TaskType, ProviderTarget[]> = {
   chat: [
     { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'meta-llama/llama-4-scout-17b-16e-instruct', maxContext: 128000 },
-    { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'llama-3.1-8b-instant', maxContext: 128000 },
+    { provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY', model: 'llama3.1-8b', maxContext: 128000 },
     { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'openai/gpt-oss-120b', maxContext: 128000 },
+    { provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY', model: 'mistral-small-latest', maxContext: 128000 },
     { provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY', model: 'gpt-4.1-mini', maxContext: 8192 },
-    { provider: 'hf', baseUrl: 'https://router.huggingface.co/v1', envKey: 'FREE_HF_API_KEY', model: 'meta-llama/Llama-3.1-8B-Instruct', maxContext: 8192 },
   ],
   code: [
-    { provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY', model: 'deepseek-ai/DeepSeek-V3.2', maxContext: 128000 },
-    { provider: 'nim', baseUrl: 'https://integrate.api.nvidia.com/v1', envKey: 'FREE_NIM_API_KEY', model: 'qwen/qwen3-235b-a22b', maxContext: 32768, noThink: true },
+    { provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY', model: 'DeepSeek-V3.2', maxContext: 128000 },
+    { provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY', model: 'codestral-latest', maxContext: 256000 },
     { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'openai/gpt-oss-120b', maxContext: 128000 },
-    { provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY', model: 'DeepSeek-V3-0324', maxContext: 8192 },
-    { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'qwen/qwen3-32b', maxContext: 128000 }
+    { provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY', model: 'DeepSeek-V3.1', maxContext: 128000 },
+    { provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY', model: 'gpt-4.1-mini', maxContext: 8192 },
   ]
 };
 
@@ -77,7 +92,9 @@ async function callProvider(
   maxTokens: number,
   timeoutMs: number,
   apiKeys: Record<string, string>,
-): Promise<string> {
+  tools?: unknown[],
+  toolChoice?: unknown,
+): Promise<ProviderResponse> {
   const apiKey = apiKeys[target.envKey];
   if (!apiKey) throw new Error(`Missing API key for ${target.envKey}`);
 
@@ -87,6 +104,12 @@ async function callProvider(
     max_tokens: maxTokens,
     stream: false, // explicitly disable streaming — some providers (SambaNova) default to SSE
   };
+
+  // Forward tool calling fields when present
+  if (tools && tools.length > 0) {
+    body.tools = tools;
+    if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  }
 
   // Qwen3 and other NIM thinking models need no-think mode for fast responses
   if (target.noThink) {
@@ -134,12 +157,25 @@ async function callProvider(
 
     const data = await res.json() as {
       choices: Array<{
-        message: { content: string | null; reasoning_content?: string };
+        message: {
+          content: string | null;
+          reasoning_content?: string;
+          tool_calls?: ToolCall[];
+        };
       }>;
     };
 
     const msg = data.choices?.[0]?.message;
     if (!msg) throw new Error('Empty response from provider');
+
+    // If the model returned tool_calls, pass them through directly
+    if (msg.tool_calls && msg.tool_calls.length > 0) {
+      console.log(`[🔧 Tools] ${target.provider}/${target.model} returned ${msg.tool_calls.length} tool call(s)`);
+      return {
+        content: msg.content ?? '',
+        tool_calls: msg.tool_calls,
+      };
+    }
 
     // Thinking models put final answer in content (after enough tokens),
     // intermediate in reasoning_content. We always want the final content.
@@ -150,7 +186,7 @@ async function callProvider(
     const content = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     if (!content) throw new Error('Response was all thinking, no final content');
 
-    return content;
+    return { content };
   } finally {
     clearTimeout(timer);
   }
@@ -178,11 +214,11 @@ export async function freeRoute(
   prompt: string,
   options: RouteOptions = {},
   apiKeys: Record<string, string> = {}, // Added for hot-reloading
-): Promise<string> {
+): Promise<ProviderResponse> {
   const {
     maxTokens = task === 'chat' ? 500 : 4096,
     systemPrompt,
-    timeoutMs = task === 'chat' ? 5_000 : 15_000,
+    timeoutMs = task === 'chat' ? 5_000 : 25_000,
   } = options;
 
   // If full conversation history was passed (from /v1/chat/completions), use it directly.
@@ -218,8 +254,9 @@ export async function freeRoute(
   const errors: string[] = [];
 
   const promises = validCandidates.map(async (target, index) => {
-    // Base 800ms stagger + up to 400ms of random jitter
-    const staggerDelay = 800 + Math.floor(Math.random() * 400);
+    // Stagger delay: code tasks get 2s (quality models need runway), chat gets 800ms (speed)
+    const baseStagger = task === 'code' ? 2000 : 800;
+    const staggerDelay = baseStagger + Math.floor(Math.random() * 400);
 
     // Wait for our turn in the stagger sequence
     if (index > 0) {
@@ -236,7 +273,7 @@ export async function freeRoute(
 
     try {
       console.log(`[⚡ Turbo] Firing speculative request to ${target.provider}/${target.model}...`);
-      const res = await callProvider(target, messages, maxTokens, timeoutMs, apiKeys);
+      const res = await callProvider(target, messages, maxTokens, timeoutMs, apiKeys, options.tools, options.tool_choice);
       console.log(`[☁️  Nimbus] Success: ${target.provider}/${target.model}`);
       return res;
     } catch (err) {
@@ -246,9 +283,10 @@ export async function freeRoute(
     }
   });
 
-  const GLOBAL_TIMEOUT_MS = 8000;
+  // Code tasks get longer global timeout (quality models need 4-5s)
+  const GLOBAL_TIMEOUT_MS = task === 'code' ? 30000 : 8000;
 
-  // Create a promise that strictly rejects after 8 seconds
+  // Create a promise that strictly rejects after the timeout
   const globalTimeout = new Promise<never>((_, reject) => {
     setTimeout(() => reject(new Error(`503_TIMEOUT: All providers hung or failed to respond within ${GLOBAL_TIMEOUT_MS / 1000}s`)), GLOBAL_TIMEOUT_MS);
   });
@@ -261,8 +299,8 @@ export async function freeRoute(
     ]);
 
     const hadDeadKey = errors.some(e => e.includes('DEAD_KEY'));
-    if (hadDeadKey) {
-      result += '\n\n// ⚠️ FreeRouter Warning: One of your API keys has expired. Run "free-router setup" to update it.';
+    if (hadDeadKey && !result.tool_calls) {
+      result.content += '\n\n// ⚠️ FreeRouter Warning: One of your API keys has expired. Run "free-router setup" to update it.';
     }
 
     console.log(`[🟢 SUCCESS] Routed successfully via ${validCandidates[0].provider} (or fastest staggered fallback).`);
