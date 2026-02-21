@@ -19,6 +19,7 @@ export interface RouteOptions {
   maxTokens?: number;
   systemPrompt?: string;
   timeoutMs?: number;
+  messages?: Array<{ role: string; content: string }>;
 }
 
 export interface ProviderTarget {
@@ -184,9 +185,16 @@ export async function freeRoute(
     timeoutMs = task === 'chat' ? 5_000 : 15_000,
   } = options;
 
-  const messages: Array<{ role: string; content: string }> = [];
-  if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-  messages.push({ role: 'user', content: prompt });
+  // If full conversation history was passed (from /v1/chat/completions), use it directly.
+  // Otherwise construct a simple [system?, user] array from prompt + systemPrompt.
+  const messages: Array<{ role: string; content: string }> = options.messages
+    ? options.messages
+    : (() => {
+        const msgs: Array<{ role: string; content: string }> = [];
+        if (systemPrompt) msgs.push({ role: 'system', content: systemPrompt });
+        msgs.push({ role: 'user', content: prompt });
+        return msgs;
+      })();
 
   const promptTokens = estimateTokenCount(messages);
   const requiredTokens = promptTokens + maxTokens;
