@@ -40,3 +40,14 @@ Identical simultaneous prompts from multiple IDE tabs should share a single upst
 
 ### Ghost Promise Cleanup
 Cancel in-flight provider requests after `Promise.any` resolves or the global timeout fires. Currently, slower providers continue running to completion even after a faster provider already returned. Would reduce unnecessary API usage.
+
+## Future Integrations
+
+### OneContext — Persistent Context Layer
+[OneContext](https://github.com/TheAgentContextLab/OneContext) is a persistent context management layer for AI agents that provides cross-session conversation memory, context compression, and multi-agent context sharing.
+
+**Why it's relevant:** Nimbus is fully stateless — every request starts fresh with no memory of previous conversations. OneContext could add cross-session memory and automatic context compression, which would directly address the Context Compression item in Medium Priority above.
+
+**Why not now:** OneContext requires Python 3.11+ and an external CLI tool, which conflicts with Nimbus's lightweight, zero-config Node.js philosophy. Its team collaboration features (Slack sharing, trajectory recording) are also not relevant for a local dev tool.
+
+**Revisit when:** Native context compression (see Medium Priority) is implemented. OneContext may solve the problem more completely and could be worth the dependency trade-off at that point.
