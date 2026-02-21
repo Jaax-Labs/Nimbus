@@ -27,6 +27,16 @@ This isn't just a list of API endpoints. FreeRouter is engineered for extreme fa
 - **IDE-Native Pseudo-Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol locally so strict clients like Cursor don't time out or crash during long generations.
 - **Model Aliasing**: Ask for `gpt-4o` or `claude-3.5-sonnet`. Nimbus silently intercepts the request and routes it to an equivalent heavy-weight open model (like DeepSeek V3 or Qwen3 235B).
 
+## 🔑 Why So Many API Keys?
+
+Each free-tier provider has aggressive rate limits, tiny token-per-minute (TPM) quotas, and occasional outages. A single provider will fail you within minutes of real coding. Nimbus uses multiple keys so it can:
+
+1. **Race providers against each other** — fires speculative requests in parallel and takes whichever responds first
+2. **Route around failures instantly** — if SambaNova is rate-limited, Groq or Mistral is already mid-flight
+3. **Match the right model to the task** — code tasks use quality-first models (DeepSeek V3.2, Codestral), chat tasks use speed-first models (Scout, Cerebras Llama)
+
+More keys = more runway. You can skip any provider during setup — Nimbus will route around it — but the more you add, the harder it is for rate limits to take you down.
+
 ## 🚀 Quick Start
 
 Nimbus is designed for zero-friction setup. Choose your preferred way to run it:
@@ -51,6 +61,16 @@ bun start
 ```
 
 Whichever option you choose, Nimbus will immediately launch an interactive setup wizard to help you grab your free API keys and connect your IDE.
+
+## 🔄 Resetting Your Config
+
+Need to swap out API keys, add a new provider, or start fresh? Run:
+
+```bash
+bun reset
+```
+
+This wipes your saved config and re-runs the setup wizard. If Nimbus is already running, it resets in-place via the server — no restart needed. If the server isn't running, it runs the wizard locally and you can `bun start` afterward.
 
 ## 👻 Running in the Background (Daemonizing)
 

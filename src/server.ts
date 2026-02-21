@@ -28,93 +28,14 @@
  */
 
 // Bun automatically loads .env at startup — no dotenv package needed.
-import { freeRoute, routerStatus, type TaskType, type RouteOptions } from './router.js';
+import { freeRoute, routerStatus, type TaskType, type RouteOptions, type ProviderResponse } from './router.js';
 import { readConfig, writeConfig, updateConfigSafe, CONFIG_DIR, CONFIG_FILE, type RouterConfig } from './config.js';
-import * as readline from 'readline/promises';
-import { exec } from 'child_process';
+import { runSetupWizard } from './setup.js';
 import * as crypto from 'crypto';
 
-// Re-export config utilities so existing consumers of server.ts don't break
+// Re-export so existing consumers of server.ts don't break
 export { readConfig, writeConfig, updateConfigSafe, CONFIG_DIR, CONFIG_FILE, type RouterConfig };
-
-
-export async function runSetupWizard(config: RouterConfig) {
-  if (process.env.NODE_ENV === 'test') return; // Skip interactive wizard in test mode
-
-  // If they already have keys, skip the wizard
-  if (Object.keys(config.keys).length > 0) return;
-
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-
-  // ANSI Color codes
-  const reset = '\x1b[0m';
-  const bold = '\x1b[1m';
-  const green = '\x1b[32m';
-  const blue = '\x1b[34m';
-  const cyan = '\x1b[36m';
-  const yellow = '\x1b[33m';
-
-  console.log(`${cyan}      _  _ ${reset}`);
-  console.log(`${cyan}    (  )  )_ ${reset}`);
-  console.log(`${cyan}   (   (   ) ) ${reset}  ${bold}NIMBUS${reset}`);
-  console.log(`${cyan}  (__________ ) ${reset}  The little cloud that routes your AI.${reset}\n`);
-
-  // Step 1: Auto-generate their local Router Key
-  const localKey = `sk-fr-${crypto.randomBytes(16).toString('hex')}`;
-  await updateConfigSafe((cfg) => {
-    cfg.keys['ROUTER_AUTH_KEY'] = localKey;
-  });
-
-  console.log(`${bold}We will open your browser to grab free API keys.${reset}`);
-  console.log('You only have to do this once.\n');
-
-  const providers = [
-    { name: 'Groq', env: 'FREE_GROQ_API_KEY', url: 'https://console.groq.com/keys', pitch: 'Provides lightning-fast Llama 3 models.' },
-    { name: 'NVIDIA NIM', env: 'FREE_NIM_API_KEY', url: 'https://build.nvidia.com/explore/discover', pitch: 'Provides the massive Qwen 235B coding model.' },
-    { name: 'GitHub Models', env: 'FREE_GITHUB_API_KEY', url: 'https://github.com/marketplace/models', pitch: 'Provides excellent fallbacks for DeepSeek.' }
-  ];
-
-  for (const p of providers) {
-    const answer = await rl.question(`${bold}Setup ${p.name}?${reset} (${p.pitch}) [Y/n]: `);
-    if (answer.toLowerCase() !== 'n') {
-      console.log(`${blue}➜ Press Enter to open ${p.name} dashboard...${reset} (or Ctrl+C to abort)`);
-      await rl.question('');
-
-      const startCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
-      exec(`${startCmd} ${p.url}`, () => { });
-
-      const key = await rl.question(`Paste your ${p.name} ${bold}API Key${reset} here: `);
-      if (key.trim()) {
-        const trimmedKey = key.trim();
-        await updateConfigSafe((cfg) => {
-          cfg.keys[p.env] = trimmedKey;
-        });
-        console.log(`${green}✅ ${p.name} Key Saved!${reset}\n`);
-      } else {
-        console.log(`${yellow}⚠️  No key provided. Skipping ${p.name}...${reset}\n`);
-      }
-    } else {
-      console.log(`⏭️  Skipped ${p.name}.\n`);
-    }
-  }
-
-  rl.close();
-
-  // Step 2: The Grand Finale Instructions
-  console.log(`\n${green}🎉 SETUP COMPLETE! You are ready to code.${reset}`);
-  console.log(`${cyan}╔══════════════════════════════════════════════════╗${reset}`);
-  console.log(`${cyan}║${reset} ${bold}IDE CONFIGURATION${reset}                               ${cyan}║${reset}`);
-  console.log(`${cyan}╠══════════════════════════════════════════════════╣${reset}`);
-  console.log(`${cyan}║${reset} 📍 Base URL: ${bold}http://localhost:7766/v1${reset}      ${cyan}║${reset}`);
-  console.log(`${cyan}║${reset} 🔑 API Key:  ${bold}${localKey}${reset}  ${cyan}║${reset}`);
-  console.log(`${cyan}║${reset} 🧠 Model:    ${bold}code${reset} (or any model name)     ${cyan}║${reset}`);
-  console.log(`${cyan}╚══════════════════════════════════════════════════╝${reset}\n`);
-
-  console.log(`${yellow}💡 Tip: To run silently in the background later, run:${reset}`);
-  console.log(`   ${blue}nohup ./freerouter-mac > router.log 2>&1 &${reset}\n`);
-
-  console.log('Starting Nimbus daemon...\n');
-}
+export { runSetupWizard } from './setup.js';
 
 const PORT = parseInt(process.env.FREE_ROUTER_PORT ?? '7766', 10);
 
@@ -161,6 +82,8 @@ async function handleOpenAI(req: Request): Promise<Response> {
     messages?: Array<{ role: string; content: string }>;
     max_tokens?: number;
     stream?: boolean;
+    tools?: unknown[];
+    tool_choice?: unknown;
   };
 
   let body: OpenAIBody;
@@ -181,49 +104,60 @@ async function handleOpenAI(req: Request): Promise<Response> {
   const prompt = lastUser;
 
   const task = modelToTask(body.model ?? '');
-  console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Task: ${task} | Messages: ${messages.length}`);
+  const hasTools = body.tools && body.tools.length > 0;
+  console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Task: ${task} | Messages: ${messages.length}${hasTools ? ` | Tools: ${body.tools!.length}` : ''}`);
   const opts: RouteOptions = { messages };
   if (body.max_tokens) opts.maxTokens = body.max_tokens;
+  if (body.tools) opts.tools = body.tools;
+  if (body.tool_choice !== undefined) opts.tool_choice = body.tool_choice;
 
   const apiKeys = readConfig().keys;
 
   if (body.stream) {
-    const resultText = await freeRoute(task, prompt, opts, apiKeys);
+    let result: ProviderResponse;
+    try {
+      result = await freeRoute(task, prompt, opts, apiKeys);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return Response.json({ error: { message: msg, type: 'server_error' } }, { status: 503 });
+    }
     const streamId = `chatcmpl-${crypto.randomUUID()}`;
 
     const stream = new ReadableStream({
       async start(controller) {
-        // Send the standard OpenAI stream initialization (proper JSON.stringify, unique ID)
-        const initPayload = JSON.stringify({
-          id: streamId,
-          object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: { role: 'assistant' } }],
-        });
-        controller.enqueue(new TextEncoder().encode(`data: ${initPayload}\n\n`));
+        const enc = new TextEncoder();
+        const send = (obj: unknown) => controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
 
-        // Artificially chunk the text into 25-character pieces to simulate streaming
-        const chunkSize = 25;
-        for (let i = 0; i < resultText.length; i += chunkSize) {
-          const chunk = resultText.slice(i, i + chunkSize);
-          const payload = JSON.stringify({
-            id: streamId,
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: { content: chunk } }],
-          });
-          controller.enqueue(new TextEncoder().encode(`data: ${payload}\n\n`));
+        // Send the standard OpenAI stream initialization
+        send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant' } }] });
 
-          // Wait 10ms between chunks to keep the IDE connection alive and simulate typing
-          await new Promise(r => setTimeout(r, 10));
+        if (result.tool_calls && result.tool_calls.length > 0) {
+          // Stream tool calls in OpenAI format
+          for (let i = 0; i < result.tool_calls.length; i++) {
+            const tc = result.tool_calls[i];
+            // First chunk: tool call id + function name
+            send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.function.name, arguments: '' } }] } }] });
+            // Stream arguments in chunks
+            const args = tc.function.arguments;
+            const chunkSize = 50;
+            for (let j = 0; j < args.length; j += chunkSize) {
+              send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { tool_calls: [{ index: i, function: { arguments: args.slice(j, j + chunkSize) } }] } }] });
+              await new Promise(r => setTimeout(r, 5));
+            }
+          }
+          // Finish with tool_calls reason
+          send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+        } else {
+          // Stream text content as before
+          const chunkSize = 25;
+          for (let i = 0; i < result.content.length; i += chunkSize) {
+            send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: result.content.slice(i, i + chunkSize) } }] });
+            await new Promise(r => setTimeout(r, 10));
+          }
+          send({ id: streamId, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
         }
 
-        // Send the finish signal (proper JSON.stringify, consistent ID)
-        const finishPayload = JSON.stringify({
-          id: streamId,
-          object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-        });
-        controller.enqueue(new TextEncoder().encode(`data: ${finishPayload}\n\n`));
-        controller.enqueue(new TextEncoder().encode(`data: [DONE]\n\n`));
+        controller.enqueue(enc.encode(`data: [DONE]\n\n`));
         controller.close();
       }
     });
@@ -238,7 +172,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
   }
 
   const start = Date.now();
-  let result: string;
+  let result: ProviderResponse;
   try {
     result = await freeRoute(task, prompt, opts, apiKeys);
   } catch (err) {
@@ -247,16 +181,21 @@ async function handleOpenAI(req: Request): Promise<Response> {
   }
 
   const model = body.model ?? 'fr-analyze';
+  const message: Record<string, unknown> = { role: 'assistant', content: result.content || null };
+  if (result.tool_calls && result.tool_calls.length > 0) {
+    message.tool_calls = result.tool_calls;
+  }
+
   return Response.json({
     id: `chatcmpl-fr-${Date.now()}`,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message: { role: 'assistant', content: result }, finish_reason: 'stop' }],
+    choices: [{ index: 0, message, finish_reason: result.tool_calls ? 'tool_calls' : 'stop' }],
     usage: {
       prompt_tokens: Math.ceil(prompt.length / 4),
-      completion_tokens: Math.ceil(result.length / 4),
-      total_tokens: Math.ceil((prompt.length + result.length) / 4),
+      completion_tokens: Math.ceil(result.content.length / 4),
+      total_tokens: Math.ceil((prompt.length + result.content.length) / 4),
     },
     _router: { task, latencyMs: Date.now() - start },
   });
@@ -288,7 +227,7 @@ async function handleRoute(req: Request): Promise<Response> {
   const start = Date.now();
   try {
     const result = await freeRoute(task, prompt, options ?? {}, readConfig().keys);
-    return Response.json({ result, latencyMs: Date.now() - start });
+    return Response.json({ result: result.content, latencyMs: Date.now() - start });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return Response.json({ error: msg }, { status: 503 });
@@ -305,6 +244,29 @@ function handleHealth(): Response {
   });
 }
 
+async function handleReset(): Promise<Response> {
+  console.log('\n[nimbus] 🔄 Reset requested — wiping config and restarting setup...');
+
+  // Wipe config to factory defaults
+  writeConfig({ keys: {}, deadKeys: [], cooldowns: {} });
+
+  // Re-run the interactive setup wizard (reads from stdin)
+  await runSetupWizard(readConfig());
+
+  // Reload the auth keys from the fresh config
+  const freshConfig = readConfig();
+  validKeys.clear();
+  const envKeys = (process.env.ROUTER_API_KEYS ?? '').split(',').map(k => k.trim()).filter(Boolean);
+  for (const k of envKeys) validKeys.add(k);
+  if (freshConfig.keys['ROUTER_AUTH_KEY']) validKeys.add(freshConfig.keys['ROUTER_AUTH_KEY']);
+
+  return Response.json({
+    status: 'reset_complete',
+    auth_key: freshConfig.keys['ROUTER_AUTH_KEY'] ?? null,
+    providers: Object.keys(freshConfig.keys).filter(k => k !== 'ROUTER_AUTH_KEY').length,
+  });
+}
+
 // ─── Server ───────────────────────────────────────────────────────────────────
 
 await runSetupWizard(readConfig());
@@ -315,6 +277,7 @@ const server = Bun.serve({
     const url = new URL(req.url);
     if (req.method === 'POST' && url.pathname === '/v1/chat/completions') return handleOpenAI(req);
     if (req.method === 'POST' && url.pathname === '/route') return handleRoute(req);
+    if (req.method === 'POST' && url.pathname === '/reset') return handleReset();
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) return handleHealth();
     return Response.json({ error: 'Not found' }, { status: 404 });
   },
@@ -324,6 +287,7 @@ console.log(`[nimbus] Listening on http://localhost:${PORT}`);
 console.log(`[nimbus] Auth: ${validKeys.size > 0 ? `${validKeys.size} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
 console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo Code)');
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');
+console.log('[nimbus] POST /reset                 wipe config + re-run setup wizard');
 console.log('[nimbus] GET  /health               status + cooldowns');
 
 process.on('SIGINT', () => { server.stop(); process.exit(0); });

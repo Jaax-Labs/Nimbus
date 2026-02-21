@@ -1,0 +1,29 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "nimbus": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Nimbus Free Router",
+      "options": {
+        "baseURL": "http://localhost:7766/v1",
+        "apiKey": "sk-fr-a08af46ad6b0db19e812eb9a0e540ba3"
+      },
+      "models": {
+        "code": {
+          "name": "Nimbus Code",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "chat": {
+          "name": "Nimbus Chat",
+          "limit": {
+            "context": 128000,
+            "output": 4096
+          }
+        }
+      }
+    }
+  }
+}
