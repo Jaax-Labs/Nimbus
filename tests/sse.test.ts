@@ -24,7 +24,7 @@ import {
     _testSetRoutes,
     _testResetRoutes,
     freeRoute,
-    type ProviderTarget,
+    type ModelProfile,
     type TaskType,
 } from '../src/router';
 import { readConfig, writeConfig, CONFIG_DIR } from '../src/config';
@@ -67,13 +67,24 @@ function startMockProvider() {
 
 // ─── Test Routes (all point at mock provider) ─────────────────────────────────
 
-const MOCK_ROUTES: Record<TaskType, ProviderTarget[]> = {
-    chat: [
-        { provider: 'mock', baseUrl: `http://localhost:${MOCK_PORT}/v1`, envKey: 'FREE_MOCK_KEY', model: 'mock-chat', maxContext: 128000 },
-    ],
-    code: [
-        { provider: 'mock', baseUrl: `http://localhost:${MOCK_PORT}/v1`, envKey: 'FREE_MOCK_KEY', model: 'mock-code', maxContext: 128000 },
-    ],
+const MOCK_BASE: Omit<ModelProfile, 'model'> = {
+    provider: 'mock',
+    baseUrl: `http://localhost:${MOCK_PORT}/v1`,
+    envKey: 'FREE_MOCK_KEY',
+    maxContext: 128000,
+    maxOutputTokens: 8192,
+    supportsTools: true,
+    qualityTier: 1,
+    speedTier: 'fast',
+    contextTier: 'xl',
+    budgetPriority: 100,
+    strengths: new Set(['chat', 'code', 'instruction_following']),
+};
+
+const MOCK_ROUTES: Record<TaskType, ModelProfile[]> = {
+    chat:   [{ ...MOCK_BASE, model: 'mock-chat' }],
+    code:   [{ ...MOCK_BASE, model: 'mock-code' }],
+    triage: [{ ...MOCK_BASE, model: 'mock-triage', maxOutputTokens: 1024 }],
 };
 
 // ─── Pseudo-Streamer (replicates server.ts logic for isolated testing) ────────
@@ -159,7 +170,8 @@ beforeAll(() => {
                 const apiKeys = readConfig().keys;
 
                 // Route through the REAL freeRoute (which now talks to mock provider)
-                const resultText = await freeRoute('chat', prompt, {}, apiKeys);
+                const routeResult = await freeRoute('chat', prompt, {}, apiKeys);
+                const resultText = routeResult.content;
 
                 if (body.stream) {
                     const { stream } = createSSEStream(resultText);

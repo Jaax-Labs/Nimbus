@@ -40,12 +40,32 @@ export async function runSetupWizard(config: RouterConfig) {
   console.log(`${bold}We will open your browser to grab free API keys.${reset}`);
   console.log('You only have to do this once.\n');
 
-  const providers = [
-    { name: 'SambaNova', env: 'FREE_SAMBANOVA_API_KEY', url: 'https://cloud.sambanova.ai/apis', pitch: 'Provides DeepSeek V3.2 — top-tier code model.' },
-    { name: 'Groq', env: 'FREE_GROQ_API_KEY', url: 'https://console.groq.com/keys', pitch: 'Provides lightning-fast Scout and GPT-OSS models.' },
-    { name: 'Mistral', env: 'FREE_MISTRAL_API_KEY', url: 'https://console.mistral.ai/api-keys', pitch: 'Provides Codestral — excellent coding model.' },
-    { name: 'Cerebras', env: 'FREE_CEREBRAS_API_KEY', url: 'https://cloud.cerebras.ai/', pitch: 'Provides ultra-fast Llama inference.' },
-    { name: 'GitHub Models', env: 'FREE_GITHUB_API_KEY', url: 'https://github.com/marketplace/models', pitch: 'Provides GPT-4.1-mini as a reliable fallback.' },
+  const providers: Array<{
+    name: string;
+    env: string;
+    url: string;
+    pitch: string;
+    accountIdEnv?: string;
+    accountIdLabel?: string;
+    accountIdHint?: string;
+  }> = [
+    { name: 'Cerebras', env: 'FREE_CEREBRAS_API_KEY', url: 'https://cloud.cerebras.ai/', pitch: 'Ultra-fast GPT-OSS-120B — primary code pool workhorse.' },
+    { name: 'Gemini', env: 'FREE_GEMINI_API_KEY', url: 'https://aistudio.google.com/apikey', pitch: 'Gemini 2.5 Flash — 1M context, no CC required. Key Cerebras backup.' },
+    { name: 'Fireworks AI', env: 'FREE_FIREWORKS_API_KEY', url: 'https://fireworks.ai/api-keys', pitch: 'Kimi K2 + DeepSeek V3.2 — 262K context, 60 RPM free tier, no CC.' },
+    { name: 'AI21', env: 'FREE_AI21_API_KEY', url: 'https://studio.ai21.com/account/api-key', pitch: 'Jamba — 256K context, tool support, free tier.' },
+    { name: 'SambaNova', env: 'FREE_SAMBANOVA_API_KEY', url: 'https://cloud.sambanova.ai/apis', pitch: 'DeepSeek V3 + R1 — strong code models, 131K context, no CC.' },
+    { name: 'Groq', env: 'FREE_GROQ_API_KEY', url: 'https://console.groq.com/keys', pitch: 'Lightning-fast Llama + Qwen models — 1K RPD free.' },
+    { name: 'Mistral', env: 'FREE_MISTRAL_API_KEY', url: 'https://console.mistral.ai/api-keys', pitch: 'Codestral (256K ctx) + devstral — specialist code models.' },
+    { name: 'GitHub Models', env: 'FREE_GITHUB_API_KEY', url: 'https://github.com/marketplace/models', pitch: 'GPT-4.1 — reliable fallback, needs GitHub account.' },
+    {
+      name: 'Cloudflare Workers AI',
+      env: 'FREE_CLOUDFLARE_API_KEY',
+      url: 'https://dash.cloudflare.com/profile/api-tokens',
+      pitch: 'Qwen 2.5 Coder 32B + Llama 3.3 70B — 10K neurons/day free.',
+      accountIdEnv: 'FREE_CLOUDFLARE_ACCOUNT_ID',
+      accountIdLabel: 'Account ID',
+      accountIdHint: 'Find it at dash.cloudflare.com → right sidebar → Account ID',
+    },
   ];
 
   for (const p of providers) {
@@ -57,12 +77,29 @@ export async function runSetupWizard(config: RouterConfig) {
       const startCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
       exec(`${startCmd} ${p.url}`, () => { });
 
+      // For providers that need "Workers AI:Run" token scope
+      if (p.name === 'Cloudflare Workers AI') {
+        console.log(`${yellow}  ⚠️  When creating the token, select "Workers AI" → "Run" permission.${reset}`);
+      }
+
       const key = await rl.question(`Paste your ${p.name} ${bold}API Key${reset} here: `);
       if (key.trim()) {
         const trimmedKey = key.trim();
         await updateConfigSafe((cfg) => {
           cfg.keys[p.env] = trimmedKey;
         });
+
+        // Prompt for account ID if required (e.g. Cloudflare)
+        if (p.accountIdEnv) {
+          console.log(`${yellow}  ${p.accountIdHint}${reset}`);
+          const accountId = await rl.question(`Paste your ${p.name} ${bold}${p.accountIdLabel}${reset} here: `);
+          if (accountId.trim()) {
+            await updateConfigSafe((cfg) => {
+              cfg.keys[p.accountIdEnv!] = accountId.trim();
+            });
+          }
+        }
+
         console.log(`${green}✅ ${p.name} Key Saved!${reset}\n`);
       } else {
         console.log(`${yellow}⚠️  No key provided. Skipping ${p.name}...${reset}\n`);

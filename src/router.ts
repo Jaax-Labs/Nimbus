@@ -29,6 +29,7 @@ export interface ToolCall {
 export interface ProviderResponse {
   content: string;
   tool_calls?: ToolCall[];
+  winnerModel?: string; // "provider/model" for observability
 }
 
 export interface RouteOptions {
@@ -49,6 +50,26 @@ applyProbeResults(ALL_MODEL_PROFILES_FLAT, _probeResults);
 
 const AFFINITY_WINDOW_MS = 5 * 60 * 1000;
 let lastWinner: { envKey: string; at: number } | null = null;
+
+// ─── Session Affinity ─────────────────────────────────────────────────────────
+// Per-conversation provider stickiness. Coding IDEs send a stable system prompt
+// for the entire session. Hashing it gives a session fingerprint so the same
+// provider wins every turn — preventing quality cliffs when a fallback fires.
+
+const SESSION_AFFINITY_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const sessionAffinity = new Map<string, { envKey: string; at: number; turns: number }>();
+
+function deriveSessionId(messages: Array<{ role: string; content: string }>): string | null {
+  const sys = messages.find(m => m.role === 'system')?.content ?? '';
+  if (sys.length < 20) return null;
+  // djb2 hash of first 500 chars of system prompt — stable across all turns
+  let h = 5381;
+  const limit = Math.min(sys.length, 500);
+  for (let i = 0; i < limit; i++) {
+    h = (((h << 5) + h) ^ sys.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36);
+}
 
 // ─── Escalating Cooldown for Persistent Errors (400s) ────────────────────────
 
@@ -84,13 +105,23 @@ function makeDefaultBudget(defaults: Partial<ProviderBudget>): ProviderBudget {
 const BASE_BOOTSTRAP: Record<string, Partial<ProviderBudget>> = {
   FREE_GROQ_API_KEY:      { rpdLimit: 1000,  tpmLimit: 8000,  rpdRemaining: 1000,  tpmRemaining: 8000 },
   FREE_CEREBRAS_API_KEY:  { rpmLimit: 30, rpdLimit: 14400, tpmLimit: 60000, tpdLimit: 1000000, rpmRemaining: 30, rpdRemaining: 14400, tpmRemaining: 60000, tpdRemaining: 1000000 },
-  FREE_MISTRAL_API_KEY:   { rpmLimit: 60, tpmLimit: 50000, tpmMonthLimit: 4000000, rpmRemaining: 60, tpmRemaining: 50000, tpmMonthRemaining: 4000000 },
+  FREE_MISTRAL_API_KEY:   { rpmLimit: 2, tpmLimit: 500000, tpmMonthLimit: 1000000000, rpmRemaining: 2, tpmRemaining: 500000, tpmMonthRemaining: 1000000000 },
   FREE_SAMBANOVA_API_KEY: { rpdLimit: 20, tpdLimit: 200000, rpdRemaining: 20, tpdRemaining: 200000 },
   FREE_GITHUB_API_KEY:    { rpdLimit: 1000, tpdLimit: 1000000, rpdRemaining: 1000, tpdRemaining: 1000000 },
   // NIM: finite one-time credit allotment — tracked via RPM only (no RPD header)
   FREE_NIM_API_KEY:       { rpmLimit: 40, rpmRemaining: 40 },
   // Gemini: 15 RPM, 1K RPD, 250K TPM free tier
   FREE_GEMINI_API_KEY:    { rpmLimit: 15, rpdLimit: 1000, tpmLimit: 250000, rpmRemaining: 15, rpdRemaining: 1000, tpmRemaining: 250000 },
+  // Together AI: conservative estimates until probed
+  FREE_TOGETHER_API_KEY:  { rpmLimit: 60, rpdLimit: 1000, tpmLimit: 100000, rpmRemaining: 60, rpdRemaining: 1000, tpmRemaining: 100000 },
+  // Fireworks: 60 RPM, 12K output TPM, 60K prompt TPM (probed 2026-02-22)
+  FREE_FIREWORKS_API_KEY: { rpmLimit: 60, tpmLimit: 12000, rpmRemaining: 60, tpmRemaining: 12000 },
+  // Hyperbolic: no funds, key valid but unusable
+  FREE_HYPERBOLIC_API_KEY: { rpmLimit: 20, tpmLimit: 100000, rpmRemaining: 0, tpmRemaining: 0 },
+  // AI21: no rate limit headers returned — conservative estimate
+  FREE_AI21_API_KEY: { rpmLimit: 30, tpmLimit: 100000, rpmRemaining: 30, tpmRemaining: 100000 },
+  // Cohere: 1000 monthly limit, ~33/day, 20 trial calls (very conservative)
+  FREE_COHERE_API_KEY: { rpdLimit: 20, rpdRemaining: 20 },
 };
 
 const probeBudgets = buildBootstrapBudgets(_probeResults);
@@ -223,6 +254,25 @@ function parseRateLimitHeaders(provider: string, envKey: string, headers: Header
       if (retryAfterGemini) budget.retryAfterMs = parseRetryAfter(retryAfterGemini);
       break;
     }
+    case 'fireworks': {
+      // Fireworks splits token limits: prompt vs generated. Track generated (binding constraint).
+      budget.rpmLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpmLimit;
+      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpmRemaining;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens-generated') ?? budget.tpmLimit;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens-generated') ?? budget.tpmRemaining;
+      break;
+    }
+    case 'cohere': {
+      // Cohere trial: x-trial-endpoint-call-limit is very low (20). Treat as rpdLimit.
+      const trialLimit = h(headers, 'x-trial-endpoint-call-limit');
+      if (trialLimit !== null) {
+        budget.rpdLimit = budget.rpdLimit === null ? trialLimit : Math.min(budget.rpdLimit, trialLimit);
+      }
+      const retryAfterCohere = headers.get('retry-after');
+      if (retryAfterCohere) budget.retryAfterMs = parseRetryAfter(retryAfterCohere);
+      break;
+    }
+    // ai21: no rate limit headers — rely entirely on bootstrap budgets
   }
 
   budget.lastUpdated = Date.now();
@@ -244,8 +294,33 @@ interface RequestContext {
  * Score a model profile against a request context.
  * Returns -Infinity if the model is a hard mismatch.
  * Higher score = better fit; fires first in the staggered race.
+ *
+ * Philosophy: optimise for INFERENCE AVAILABILITY across the day, not raw quota
+ * accumulation. A provider with 14K RPD and one with 1K RPD are equally available
+ * when both are fresh — the RPD difference is not a per-request quality signal.
+ * Concentrating all requests on the highest-RPD provider creates a cliff when it
+ * exhausts; distributing load across providers keeps the user covered all day.
+ *
+ * Priority order (by weight):
+ *   1. Quality tier     (0–40 pts) — PRIMARY: correct output matters most
+ *   2. Speed tier       (0–15 pts) — fast output is the next priority
+ *   3. Budget health    (0–15 pts) — % of daily budget remaining (not absolute count)
+ *                                    providers that have burned more of their limit
+ *                                    naturally yield to fresher ones
+ *   4. Context headroom (0–10 pts) — prefer models with more room for growing convos
+ *   5. Strength match   (0–10 pts) — bonus for task-specialized models
+ *   6. Tool proficiency (0–10 pts) — bonus for tool-native models when tools present
+ *
+ * Budget health uses PERCENTAGE of limit remaining, not absolute count. This means
+ * Cerebras at 50% remaining and Groq at 50% remaining score identically — they
+ * compete on quality and speed instead. As any provider exhausts its proportional
+ * share it naturally yields to fresher peers, regardless of absolute limit size.
  */
-export function scoreCandidate(profile: ModelProfile, ctx: RequestContext): number {
+export function scoreCandidate(
+  profile: ModelProfile,
+  ctx: RequestContext,
+  budget?: ProviderBudget,
+): number {
   if (ctx.hasTools && !profile.supportsTools) return -Infinity;
   // Reject providers where tool schemas eat >40% of context — they'd be stripped,
   // and a model trained on tool-use will hallucinate tool syntax as plain text instead.
@@ -253,21 +328,46 @@ export function scoreCandidate(profile: ModelProfile, ctx: RequestContext): numb
 
   let score = 0;
 
-  score += (5 - profile.qualityTier) * 10;
-  score += profile.budgetPriority * 0.3;
+  // ── 1. Quality (40 pts max) — PRIMARY ───────────────────────────────────────
+  // Correct output is the user's top priority. Quality is now the dominant signal.
+  const qualityPts: Record<number, number> = { 1: 40, 2: 25, 3: 10, 4: 2 };
+  score += qualityPts[profile.qualityTier] ?? 2;
 
-  const required = ctx.promptTokens + ctx.maxTokens;
-  const headroomRatio = (profile.maxContext - required) / profile.maxContext;
-  if (headroomRatio >= 0.5) score += 20;
-  else if (headroomRatio >= 0.25) score += 10;
-  else if (headroomRatio >= 0.1) score += 5;
+  // ── 2. Speed (15 pts max) ───────────────────────────────────────────────────
+  const speedPts: Record<string, number> = { instant: 15, fast: 10, medium: 4, slow: 0 };
+  score += speedPts[profile.speedTier] ?? 0;
 
-  if (ctx.task === 'chat') {
-    const speedBonus: Record<string, number> = { instant: 10, fast: 7, medium: 3, slow: 0 };
-    score += speedBonus[profile.speedTier] ?? 0;
+  // ── 3. Budget Health (15 pts max) ───────────────────────────────────────────
+  // Percentage of daily limits remaining — not absolute counts.
+  // This prevents high-RPD providers from dominating low-RPD ones purely by size.
+  // Unknown limits → assume 100% healthy (15 pts) so new providers aren't penalised.
+  {
+    let healthRatio = 1.0;
+    if (budget) {
+      if (budget.rpdLimit && budget.rpdRemaining !== null) {
+        healthRatio = Math.min(healthRatio, budget.rpdRemaining / budget.rpdLimit);
+      }
+      if (budget.tpdLimit && budget.tpdRemaining !== null) {
+        healthRatio = Math.min(healthRatio, budget.tpdRemaining / budget.tpdLimit);
+      }
+      if (budget.tpmMonthLimit && budget.tpmMonthRemaining !== null) {
+        healthRatio = Math.min(healthRatio, budget.tpmMonthRemaining / budget.tpmMonthLimit);
+      }
+    }
+    score += healthRatio * 15;
   }
 
+  // ── 4. Context headroom (10 pts max) ────────────────────────────────────────
+  const required = ctx.promptTokens + ctx.maxTokens;
+  const headroomRatio = (profile.maxContext - required) / profile.maxContext;
+  if (headroomRatio >= 0.75) score += 10;
+  else if (headroomRatio >= 0.5) score += 6;
+  else if (headroomRatio >= 0.25) score += 2;
+
+  // ── 5. Task strength match (10 pts max) ─────────────────────────────────────
   if (profile.strengths.has(ctx.task)) score += 10;
+
+  // ── 6. Tool proficiency bonus (10 pts max) ───────────────────────────────────
   if (ctx.hasTools && profile.strengths.has('tool_use')) score += 10;
 
   return score;
@@ -280,6 +380,44 @@ const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0'
 ];
 const INSTANCE_USER_AGENT = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+
+// ─── Mistral Tool ID Normalization ────────────────────────────────────────────
+// Mistral requires tool_call IDs to be alphanumeric (no hyphens/special chars).
+// When a session starts on Cerebras (UUID-style IDs like "abc-123-def") and then
+// falls back to Mistral mid-session, Mistral 400s on the hyphenated history.
+// This normalizes IDs consistently across both the call and its results.
+
+function normalizeMistralToolIds(
+  messages: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const idMap = new Map<string, string>();
+
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls as Array<{ id: string }>) {
+        if (tc.id && !idMap.has(tc.id)) {
+          idMap.set(tc.id, tc.id.replace(/-/g, '').slice(0, 24));
+        }
+      }
+    }
+  }
+
+  if (idMap.size === 0) return messages;
+
+  return messages.map(msg => {
+    const m = { ...msg };
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      m.tool_calls = (m.tool_calls as Array<{ id: string; [k: string]: unknown }>).map(tc => ({
+        ...tc,
+        id: idMap.get(tc.id) ?? tc.id,
+      }));
+    }
+    if (typeof m.tool_call_id === 'string' && idMap.has(m.tool_call_id)) {
+      m.tool_call_id = idMap.get(m.tool_call_id);
+    }
+    return m;
+  });
+}
 
 // ─── Core fetch ───────────────────────────────────────────────────────────────
 
@@ -316,9 +454,14 @@ async function callProvider(
     }
   }
 
+  // Mistral rejects UUID-format tool call IDs (hyphens) — normalize them
+  const effectiveMessages = target.provider === 'mistral'
+    ? normalizeMistralToolIds(messages as Array<Record<string, unknown>>) as typeof messages
+    : messages;
+
   const body: Record<string, unknown> = {
     model: target.model,
-    messages,
+    messages: effectiveMessages,
     max_tokens: maxTokens,
     stream: false,
   };
@@ -328,7 +471,8 @@ async function callProvider(
     if (effectiveToolChoice !== undefined) body.tool_choice = effectiveToolChoice;
   }
 
-  if (target.noThink) {
+  // Groq doesn't support chat_template_kwargs — skip noThink suppression for it
+  if (target.noThink && target.provider !== 'groq') {
     body.chat_template_kwargs = { thinking_mode: 'no-think' };
   }
 
@@ -371,20 +515,36 @@ async function callProvider(
     }
 
     if (res.status === 413) {
+      // 413 = this specific payload was too large; the token budget is not spent.
+      // Don't zero tpmRemaining — doing so blackholes the provider for all future requests.
+      // Just back off briefly so the client can retry with a smaller payload or route elsewhere.
       const budget = providerBudgets.get(target.envKey);
       if (budget) {
-        budget.tpmRemaining = 0;
-        budget.retryAfterMs = Date.now() + 30000;
+        budget.retryAfterMs = Date.now() + 60_000;
         budget.lastUpdated = Date.now();
       }
-      console.log(`[📦 Too Large] 413 from ${target.provider}/${target.model}. Short cooldown.`);
+      console.log(`[📦 Too Large] 413 from ${target.provider}/${target.model}. 60s backoff.`);
       throw new Error(`413 payload too large: ${target.provider}/${target.model}`);
+    }
+
+    if (res.status === 402) {
+      // 402 = trial exhausted or credit depleted (Cohere trial, etc.).
+      // Zero the RPD budget so this provider is excluded from future scoring.
+      const budget = providerBudgets.get(target.envKey);
+      if (budget) {
+        budget.rpdRemaining = 0;
+        budget.lastUpdated = Date.now();
+      }
+      console.log(`[💳 Trial Exhausted] 402 from ${target.provider}/${target.model}. Marking budget exhausted.`);
+      throw new Error(`402 trial exhausted: ${target.provider}/${target.model}`);
     }
 
     if (res.status === 400) {
       const errBody = await res.text();
-      const errorCount = (providerErrorCounts.get(target.envKey) ?? 0) + 1;
-      providerErrorCounts.set(target.envKey, errorCount);
+      // Keyed per model (not per API key) so one bad model doesn't poison siblings on the same key
+      const errorModelKey = `${target.envKey}/${target.model}`;
+      const errorCount = (providerErrorCounts.get(errorModelKey) ?? 0) + 1;
+      providerErrorCounts.set(errorModelKey, errorCount);
       const cooldownMs = ERROR_COOLDOWN_LADDER[Math.min(errorCount - 1, ERROR_COOLDOWN_LADDER.length - 1)];
       updateConfigSafe((config) => {
         config.cooldowns[target.envKey] = Date.now() + cooldownMs;
@@ -399,8 +559,8 @@ async function callProvider(
       throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 200)}`);
     }
 
-    if (providerErrorCounts.has(target.envKey)) {
-      providerErrorCounts.delete(target.envKey);
+    if (providerErrorCounts.has(`${target.envKey}/${target.model}`)) {
+      providerErrorCounts.delete(`${target.envKey}/${target.model}`);
     }
 
     parseRateLimitHeaders(target.provider, target.envKey, res.headers);
@@ -442,9 +602,16 @@ async function callProvider(
 }
 
 export function estimateTokenCount(messages: Array<{ role: string; content: string }>, tools?: unknown[]): number {
+  // Prose (natural language): ~4 chars per token
   const combinedText = messages.map(m => m.content).join('\n\n');
+  const msgTokens = Math.ceil(combinedText.length / 4);
+
+  // JSON tool schemas: ~2 chars per token — field names, quotes, brackets are token-dense
+  // Using flat /3.5 here was underestimating tool overhead by ~2x, causing wrong context filtering
   const toolsText = tools ? JSON.stringify(tools) : '';
-  return Math.ceil((combinedText.length + toolsText.length) / 3.5);
+  const toolTokens = Math.ceil(toolsText.length / 2);
+
+  return msgTokens + toolTokens;
 }
 
 // ─── Public interface ─────────────────────────────────────────────────────────
@@ -457,7 +624,7 @@ export async function freeRoute(
   _retried = false,
 ): Promise<ProviderResponse> {
   const {
-    maxTokens = task === 'code' ? 4096 : 500,
+    maxTokens = task === 'code' ? 4096 : task === 'triage' ? 256 : 1024,
     systemPrompt,
     timeoutMs = task === 'code' ? 25_000 : 5_000,
   } = options;
@@ -496,12 +663,18 @@ export async function freeRoute(
     const cooldownExpiry = config.cooldowns[target.envKey] || 0;
     if (now < cooldownExpiry) return false;
     if (requiredTokens > target.maxContext) return false;
+    // Ensure the model can emit the requested output length
+    if (maxTokens > target.maxOutputTokens) return false;
 
     const budget = providerBudgets.get(target.envKey);
     if (budget) {
       if (budget.rpdRemaining === 0) return false;
       if (budget.tpdRemaining !== null && budget.tpdRemaining < requiredTokens) return false;
-      if (budget.tpmRemaining !== null && budget.tpmRemaining < requiredTokens
+      // Fireworks tracks output-only TPM (x-ratelimit-remaining-tokens-generated).
+      // Comparing against requiredTokens (input+output) would incorrectly exclude it
+      // for large-prompt requests even when plenty of output capacity remains.
+      const tpmThreshold = target.provider === 'fireworks' ? maxTokens : requiredTokens;
+      if (budget.tpmRemaining !== null && budget.tpmRemaining < tpmThreshold
           && (now - budget.lastUpdated) < 65000) return false;
       if (budget.tpmMonthRemaining === 0) return false;
       if (budget.retryAfterMs && now < budget.retryAfterMs) return false;
@@ -510,22 +683,60 @@ export async function freeRoute(
     return true;
   });
 
-  // Step 2: Score and sort descending
+  // Step 2: Score and sort descending.
+  // Each provider is scored against its own budget health (% remaining), not
+  // normalised against the pool. Quality is the primary differentiator; all
+  // fresh T1 providers compete within a ~5pt band regardless of RPD size.
   const scored = hardFiltered
-    .map(profile => ({ profile, score: scoreCandidate(profile, reqCtx) }))
+    .map(profile => ({
+      profile,
+      score: scoreCandidate(
+        profile, reqCtx,
+        providerBudgets.get(profile.envKey),
+      ),
+    }))
     .filter(c => c.score !== -Infinity)
     .sort((a, b) => b.score - a.score);
 
-  // Step 3: Affinity re-sort
-  const affinityEnvKey = lastWinner && (now - lastWinner.at) < AFFINITY_WINDOW_MS
+  // Step 3: Session affinity boost (per-conversation, highest priority)
+  // Derived from hashing the system prompt — stable across all turns of a chat session.
+  const sessionId = deriveSessionId(messages);
+  const sessionEntry = sessionId ? sessionAffinity.get(sessionId) : null;
+  const sessionEnvKey = sessionEntry && (now - sessionEntry.at) < SESSION_AFFINITY_TTL_MS
+    ? sessionEntry.envKey : null;
+
+  if (sessionEnvKey) {
+    const sessionTurns = sessionEntry!.turns;
+    const sessionBudget = providerBudgets.get(sessionEnvKey);
+    // Budget health ratio: 1.0 = full, 0.0 = exhausted
+    let healthRatio = 1.0;
+    if (sessionBudget) {
+      if (sessionBudget.rpdLimit && sessionBudget.rpdRemaining !== null)
+        healthRatio = Math.min(healthRatio, sessionBudget.rpdRemaining / sessionBudget.rpdLimit);
+      if (sessionBudget.tpmLimit && sessionBudget.tpmRemaining !== null)
+        healthRatio = Math.min(healthRatio, sessionBudget.tpmRemaining / sessionBudget.tpmLimit);
+    }
+    // Turn decay: 1.0 at turn 1 → 0.0 at turn 25
+    const turnDecay = Math.max(0, 1 - sessionTurns * 0.04);
+    const affinityBonus = Math.round(50 * healthRatio * turnDecay);
+    for (const c of scored) {
+      if (c.profile.envKey === sessionEnvKey) c.score += affinityBonus;
+    }
+    scored.sort((a, b) => b.score - a.score);
+  }
+
+  // Step 4: Global last-winner affinity (cross-session, lower priority)
+  // Uses the same score-bonus mechanism as session affinity — NOT a binary sort override.
+  // +20 pts: enough to prefer the same provider when scores are close, but the 60-pt quota
+  // signal can still override it if the affinity provider is running low.
+  const affinityEnvKey = !sessionEnvKey && lastWinner && (now - lastWinner.at) < AFFINITY_WINDOW_MS
     ? lastWinner.envKey : null;
 
   if (affinityEnvKey) {
-    scored.sort((a, b) => {
-      const aMatch = a.profile.envKey === affinityEnvKey ? 0 : 1;
-      const bMatch = b.profile.envKey === affinityEnvKey ? 0 : 1;
-      return aMatch - bMatch;
-    });
+    for (const c of scored) {
+      if (c.profile.envKey === affinityEnvKey) c.score += 20;
+    }
+    scored.sort((a, b) => b.score - a.score);
   }
 
   const validCandidates = scored.map(c => c.profile);
@@ -560,18 +771,43 @@ export async function freeRoute(
       }
     }
 
-    throw new Error(`No available providers for task "${task}" with context size ${requiredTokens}`);
+    // Build a diagnostic breakdown so the client knows WHY routing failed
+    const diagnostics = _activeRoutes[task].map(target => {
+      if (config.deadKeys.includes(target.envKey)) return `  ${target.provider}/${target.model}: dead key`;
+      const cooldownExpiry = config.cooldowns[target.envKey] || 0;
+      if (now < cooldownExpiry) return `  ${target.provider}/${target.model}: cooldown until ${new Date(cooldownExpiry).toISOString()}`;
+      if (requiredTokens > target.maxContext) return `  ${target.provider}/${target.model}: context too large (need ${requiredTokens}, max ${target.maxContext})`;
+      if (maxTokens > target.maxOutputTokens) return `  ${target.provider}/${target.model}: output limit (need ${maxTokens}, max ${target.maxOutputTokens})`;
+      const budget = providerBudgets.get(target.envKey);
+      if (budget) {
+        if (budget.rpdRemaining === 0) return `  ${target.provider}/${target.model}: RPD exhausted`;
+        if (budget.tpdRemaining !== null && budget.tpdRemaining < requiredTokens) return `  ${target.provider}/${target.model}: TPD exhausted (${budget.tpdRemaining} remaining, need ${requiredTokens})`;
+        if (budget.retryAfterMs && now < budget.retryAfterMs) return `  ${target.provider}/${target.model}: rate limited until ${new Date(budget.retryAfterMs).toISOString()}`;
+      }
+      return `  ${target.provider}/${target.model}: scored -Infinity (tool/context mismatch)`;
+    });
+    throw new Error(
+      `No available providers for task "${task}" (${requiredTokens} tokens required):\n${diagnostics.join('\n')}`
+    );
   }
 
   const errors: string[] = [];
   const raceController = new AbortController();
 
-  const promises = validCandidates.map(async (target, index) => {
-    const baseStagger = task === 'code' ? 2000 : 800;
-    const staggerDelay = baseStagger + Math.floor(Math.random() * 400);
+  // Stagger delay: proportional to score gap between this candidate and the leader.
+  // Large gap → long stagger (leader is confident, don't waste quota firing backups early).
+  // Small gap → short stagger (uncertain; fire backup quickly as insurance).
+  // Cap at timeout/3 so backups always have time to respond if the leader fails.
+  const topScore = scored[0]?.score ?? 0;
+  const maxStaggerMs = Math.floor(timeoutMs / 3);
 
+  const promises = validCandidates.map(async (target, index) => {
     if (index > 0) {
-      await new Promise(resolve => setTimeout(resolve, index * staggerDelay));
+      const gap = topScore - (scored[index]?.score ?? topScore);
+      const baseStagger = task === 'code' ? 600 : 250;
+      const gapStagger = Math.floor(gap * (task === 'code' ? 60 : 25));
+      const staggerMs = Math.min(baseStagger + gapStagger, maxStaggerMs);
+      await new Promise(resolve => setTimeout(resolve, staggerMs));
     }
 
     if (raceController.signal.aborted) {
@@ -615,12 +851,29 @@ export async function freeRoute(
     raceController.abort();
     lastWinner = { envKey: winner.envKey, at: Date.now() };
 
-    const hadDeadKey = errors.some(e => e.includes('DEAD_KEY'));
-    if (hadDeadKey && !result.tool_calls) {
-      result.content += '\n\n// ⚠️ FreeRouter Warning: One of your API keys has expired. Run "free-router setup" to update it.';
+    // Store session-level affinity so the same provider wins future turns
+    if (sessionId) {
+      const prevEntry = sessionAffinity.get(sessionId);
+      const prevTurns = (prevEntry?.envKey === winner.envKey ? (prevEntry.turns ?? 0) : 0);
+      sessionAffinity.set(sessionId, { envKey: winner.envKey, at: Date.now(), turns: prevTurns + 1 });
+      // Prune stale sessions (keep map bounded)
+      if (sessionAffinity.size > 500) {
+        const staleThreshold = Date.now() - SESSION_AFFINITY_TTL_MS;
+        for (const [sid, entry] of sessionAffinity) {
+          if (entry.at < staleThreshold) sessionAffinity.delete(sid);
+        }
+      }
     }
 
-    console.log(`[🟢 SUCCESS] Routed via ${winner.provider}/${winner.model}${winner.envKey === affinityEnvKey ? ' (affinity hit)' : ''}`);
+    const hadDeadKey = errors.some(e => e.includes('DEAD_KEY'));
+    if (hadDeadKey) {
+      // Log the warning server-side — never corrupt response content
+      console.warn('\n[⚠️  KEY EXPIRED] One or more API keys are dead. Run `bun reset` to update.');
+    }
+
+    const affinityType = sessionEnvKey ? 'session' : affinityEnvKey ? 'global' : null;
+    console.log(`[🟢 SUCCESS] Routed via ${winner.provider}/${winner.model}${affinityType ? ` (${affinityType} affinity)` : ''}`);
+    result.winnerModel = `${winner.provider}/${winner.model}`;
     return result;
   } catch (aggregateErr) {
     raceController.abort();

@@ -38,10 +38,6 @@ export interface ModelProfile {
   speedTier: 'instant' | 'fast' | 'medium' | 'slow';
   contextTier: 'small' | 'medium' | 'large' | 'xl'; // <10k | <32k | <100k | 100k+
 
-  // Budget scarcity — 0 = very scarce (save for important tasks), 100 = abundant
-  // SambaNova 20 RPD → 10, Cerebras 14.4K RPD → 90
-  budgetPriority: number;
-
   // Task strengths — used for strength-alignment scoring bonus
   strengths: Set<'code' | 'chat' | 'long_context' | 'tool_use' | 'instruction_following'>;
 
@@ -52,100 +48,131 @@ export interface ModelProfile {
 
 // ─── Model Registry ───────────────────────────────────────────────────────────
 //
-// Benchmark evidence (Feb 21-22 2026, standardized TypeScript retry function):
-// Quality Tier 1: SambaNova DeepSeek-V3.2 (3.2s), Mistral codestral (4.2s),
-//                 Groq GPT-OSS-120B (1.5s), GitHub GPT-4.1 (1.7s),
-//                 NIM kimi-k2 / qwen3-235b (finite credits — last resort)
-// Quality Tier 2: SambaNova DeepSeek-V3.1 (1.6s), Groq Scout-17B (1.2s),
-//                 Mistral small (1.8s), GitHub gpt-4.1-mini, Gemini 2.0 Flash
-// Quality Tier 3: Cerebras llama3.1-8b (0.4s instant), SambaNova Qwen3-235B (3.8s)
+// Benchmark evidence (Feb 22 2026, updated with provider API verification):
+// Quality Tier 1: Cerebras gpt-oss-120b (instant!, 131K ctx, 1M TPD),
+//                 Groq GPT-OSS-120B (1.5s, 131K), Groq kimi-k2 (2s, 131K),
+//                 Groq llama-3.3-70b (1.5s, 131K), GitHub GPT-4.1 (1.7s),
+//                 SambaNova DeepSeek-R1-0528 (reasoning, 131K),
+//                 Mistral devstral (code agent, 128K), Mistral codestral (4.2s, 256K!),
+//                 Mistral large (flagship, 128K), Gemini 2.5 Flash (1M ctx, 65K out)
+// Quality Tier 2: SambaNova DeepSeek-V3-0324 (1.6s), SambaNova DeepSeek-V3.1,
+//                 SambaNova Llama-4-Maverick-17B (preview), Groq Scout-17B (1.2s),
+//                 Groq llama-4-maverick, Groq qwen3-32b (60 RPM — highest RPM!),
+//                 Mistral small, GitHub gpt-4.1-mini
+// Quality Tier 3: SambaNova Qwen3-235B (3.8s, thinking off), Groq GPT-OSS-20B,
+//                 Gemini 2.5 Flash-Lite (instant, 1M ctx, replaces 2.0 Flash-Lite)
+// Quality Tier 4: Cerebras llama3.1-8b (0.4s instant — speed/volume only),
+//                 Groq llama-3.1-8b-instant (14.4K RPD — triage volume)
 //
 // NOTE: Cerebras llama-3.3-70b deprecated Feb 16 2026, removed from registry.
+// NOTE: NIM removed — finite one-time credit allotment (~1K-5K total), not sustainable.
+// ⚠️  Gemini 2.0 Flash + Flash-Lite REMOVED — retiring March 3 2026. Use 2.5 variants.
 //
-// budgetPriority: reflects how scarce daily quota is
-//   NIM             → 5  (finite one-time credit allotment, treat as emergency)
-//   SambaNova 20 RPD → 10 (exhaustible in 2 hours if used for every request)
-//   Groq 1K RPD      → 60 (gated by 8K TPM, not requests)
-//   Mistral 50K TPM  → 70 (monthly cap is the real constraint)
-//   Gemini 250K TPM  → 75 (generous, 15 RPM limit is primary constraint)
-//   GitHub 1K RPD    → 80 (generous daily, TPD unknown)
-//   Cerebras 14.4K RPD → 90 (most generous free tier)
+// ⚠️  CRITICAL RATE LIMIT CORRECTIONS (actual vs. previously assumed):
+//   Mistral:   2 RPM shared across ALL Mistral models (was incorrectly set to 60 RPM).
+//              500K TPM, 1B tokens/month. RPM is the bottleneck, not TPM.
+//   Codestral: 256K context window (was incorrectly set to 50K).
+//   GitHub:    Free tier is 8K in / 4K out (Copilot tier has more; we use free).
+//
+// Routing priority is determined live from remaining quota in router.ts (scoreCandidate).
+// The provider with the most remaining RPD/RPM scores highest — no static priority needed.
 
 export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
   chat: [
-    // Speed tier: fast small models for low-latency chat
+    // ─── Instant speed: sub-200ms for low-latency turns ───────────────────────
     {
-      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
-      model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-      maxContext: 131072, maxOutputTokens: 4096,
+      // 131K context, instant speed, 1M TPD — flagship Cerebras model
+      provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY',
+      model: 'gpt-oss-120b',
+      maxContext: 131072, maxOutputTokens: 8192,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
-      strengths: new Set(['chat', 'instruction_following']),
+      qualityTier: 1, speedTier: 'instant', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
     },
     {
+      // Speed-only fallback: 8K context limits usefulness, but sub-100ms
       provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY',
       model: 'llama3.1-8b',
       maxContext: 8192, maxOutputTokens: 8192,
       supportsTools: false,
-      qualityTier: 4, speedTier: 'instant', contextTier: 'small', budgetPriority: 90,
+      qualityTier: 4, speedTier: 'instant', contextTier: 'small',
       strengths: new Set(['chat']),
     },
+    // ─── Fast Groq pool (131K context each, 1K RPD shared) ────────────────────
     {
       provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
       model: 'openai/gpt-oss-120b',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
     },
-    // New Groq models (all 131K context, verified via API)
     {
       provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
       model: 'llama-3.3-70b-versatile',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+      maxContext: 131072, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['chat', 'instruction_following']),
     },
     {
       provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
       model: 'meta-llama/llama-4-maverick-17b-128e-instruct',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      // 60 RPM — highest RPM of any model we have (vs 30 RPM for other Groq)
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'qwen/qwen3-32b', noThink: true,
+      maxContext: 131072, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following']),
     },
     {
       provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
       model: 'openai/gpt-oss-20b',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 3, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 3, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'code']),
     },
-    // Quality tier: large models + long-context fallbacks
+    // ─── Quality + long-context ────────────────────────────────────────────────
     {
+      // Flagship quality, 128K context — 2 RPM shared Mistral limit, use sparingly
       provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
-      model: 'mistral-small-latest',
-      maxContext: 50000, maxOutputTokens: 4096,
+      model: 'mistral-large-latest',
+      maxContext: 128000, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'medium', contextTier: 'large', budgetPriority: 70,
+      qualityTier: 1, speedTier: 'medium', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following', 'tool_use']),
     },
     {
+      // Free tier: 8K input / 4K output (Copilot plan has more; we use free tier)
       provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
       model: 'gpt-4.1',
-      maxContext: 16000, maxOutputTokens: 8192,  // 413d at 26K — actual GitHub inference limit unknown, conservative until probed
+      maxContext: 8000, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'medium', budgetPriority: 80,
-      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
+      qualityTier: 1, speedTier: 'fast', contextTier: 'small',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
     },
     {
       provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
       model: 'gpt-4.1-mini',
-      maxContext: 8192, maxOutputTokens: 8192,
+      maxContext: 8000, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'small', budgetPriority: 80,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'small',
       strengths: new Set(['chat', 'instruction_following', 'tool_use']),
     },
     {
@@ -153,209 +180,303 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       model: 'DeepSeek-V3-0324',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 10,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'instruction_following']),
     },
-    // New SambaNova models (verified via API)
     {
       provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
       model: 'Meta-Llama-3.3-70B-Instruct',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 10,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following', 'tool_use']),
     },
-    // Large-context fallback
+    // ─── Fireworks (60 RPM shared, 12K output TPM) ────────────────────────────
     {
-      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.0-flash',
-      maxContext: 1048576, maxOutputTokens: 8192,
+      // Kimi K2: 262K context, instant speed, excellent at reasoning
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/kimi-k2-instruct-0905',
+      maxContext: 262144, maxOutputTokens: 8192,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 75,
-      strengths: new Set(['chat', 'instruction_following', 'tool_use', 'long_context']),
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
-    // New Gemini models (verified via API)
+    {
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/gpt-oss-120b',
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      // DeepSeek V3.2, 163K context
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/deepseek-v3p2',
+      maxContext: 163840, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following']),
+    },
+    // ─── AI21 Jamba (256K context each) ───────────────────────────────────────
+    {
+      provider: 'ai21', baseUrl: 'https://api.ai21.com/studio/v1', envKey: 'FREE_AI21_API_KEY',
+      model: 'jamba-large-1.7-2025-07',
+      maxContext: 256000, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['chat', 'long_context', 'instruction_following', 'tool_use']),
+    },
+    {
+      provider: 'ai21', baseUrl: 'https://api.ai21.com/studio/v1', envKey: 'FREE_AI21_API_KEY',
+      model: 'jamba-mini-2-2026-01',
+      maxContext: 256000, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 3, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['chat', 'instruction_following']),
+    },
+    // ─── Cohere (1K monthly RPD, 20 trial — last resort) ─────────────────────
+    {
+      provider: 'cohere', baseUrl: 'https://api.cohere.com/compatibility/v1', envKey: 'FREE_COHERE_API_KEY',
+      model: 'command-r-plus-08-2024',
+      maxContext: 128000, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['chat', 'instruction_following', 'tool_use']),
+    },
+    // ─── 1M-context Gemini pool ────────────────────────────────────────────────
     {
       provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
       model: 'gemini-2.5-flash',
       maxContext: 1048576, maxOutputTokens: 65536,
       supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 75,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
     {
+      // 15 RPM, 1K RPD — replaces retired gemini-2.0-flash-lite
       provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.0-flash-lite',
+      model: 'gemini-2.5-flash-lite',
       maxContext: 1048576, maxOutputTokens: 8192,
       supportsTools: true,
-      qualityTier: 3, speedTier: 'instant', contextTier: 'xl', budgetPriority: 75,
+      qualityTier: 3, speedTier: 'instant', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following']),
+    },
+    {
+      // Premium: 5 RPM, 100 RPD — last-resort quality for very long context
+      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
+      model: 'gemini-2.5-pro',
+      maxContext: 1048576, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'slow', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
   ],
   code: [
-    // Quality tier 1: best code models (2s stagger gives them runway)
+    // ─── Quality tier 1: Best code models ─────────────────────────────────────
     {
-      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
-      model: 'DeepSeek-V3.2',
-      maxContext: 8192, maxOutputTokens: 4096,
+      // 131K context, instant speed, 1M TPD — massive upgrade for code pool
+      provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY',
+      model: 'gpt-oss-120b',
+      maxContext: 131072, maxOutputTokens: 8192,
       supportsTools: true,
-      qualityTier: 1, speedTier: 'medium', contextTier: 'small', budgetPriority: 10,
+      qualityTier: 1, speedTier: 'instant', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      // Code agent specialist — 2 RPM shared Mistral limit, high quality for code
+      provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
+      model: 'devstral-latest',
+      maxContext: 128000, maxOutputTokens: 8192,
+      supportsTools: false,
+      qualityTier: 1, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['code']),
+    },
+    {
+      // 256K context (corrected from 50K) — 2 RPM shared Mistral limit
+      provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
+      model: 'codestral-latest',
+      maxContext: 256000, maxOutputTokens: 8192,
+      supportsTools: false,
+      qualityTier: 1, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['code']),
+    },
+    {
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'openai/gpt-oss-120b',
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'moonshotai/kimi-k2-instruct',
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['code', 'instruction_following', 'long_context', 'tool_use']),
+    },
+    {
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'llama-3.3-70b-versatile',
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      // Reasoning model — strong for complex debugging, but slow (no tools)
+      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
+      model: 'DeepSeek-R1-0528',
+      maxContext: 131072, maxOutputTokens: 4096,
+      supportsTools: false,
+      qualityTier: 1, speedTier: 'slow', contextTier: 'xl',
       strengths: new Set(['code', 'instruction_following']),
     },
     {
-      provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
-      model: 'codestral-latest',
-      maxContext: 50000, maxOutputTokens: 4096,
-      supportsTools: false,  // code model, tools waste context
-      qualityTier: 1, speedTier: 'medium', contextTier: 'large', budgetPriority: 70,
-      strengths: new Set(['code']),
+      // Free tier: 8K input / 4K output (corrected from 16K)
+      provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
+      model: 'gpt-4.1',
+      maxContext: 8000, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'small',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
     },
-    // Quality tier 2: strong generalist models
     {
-      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
-      model: 'Qwen3-235B', noThink: true,
-      maxContext: 65536, maxOutputTokens: 4096,
-      supportsTools: false,  // thinking model, unreliable tool parsing
-      qualityTier: 3, speedTier: 'slow', contextTier: 'large', budgetPriority: 10,
-      strengths: new Set(['code']),
+      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
+      model: 'gemini-2.5-flash',
+      maxContext: 1048576, maxOutputTokens: 65536,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
+    },
+    // ─── Fireworks (60 RPM, 12K output TPM shared) ────────────────────────────
+    {
+      // Kimi K2: 262K context — largest context in code pool
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/kimi-k2-instruct-0905',
+      maxContext: 262144, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
+    },
+    {
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/gpt-oss-120b',
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
+    },
+    {
+      provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
+      model: 'accounts/fireworks/models/deepseek-v3p2',
+      maxContext: 163840, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'instruction_following']),
+    },
+    // ─── AI21 Jamba (256K context, tools) ─────────────────────────────────────
+    {
+      provider: 'ai21', baseUrl: 'https://api.ai21.com/studio/v1', envKey: 'FREE_AI21_API_KEY',
+      model: 'jamba-large-1.7-2025-07',
+      maxContext: 256000, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'medium', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
+    },
+    // ─── Quality tier 2: Strong generalist models ──────────────────────────────
+    {
+      // 60 RPM — highest RPM of any model we have, great for burst code requests
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'qwen/qwen3-32b', noThink: true,
+      maxContext: 131072, maxOutputTokens: 8192,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'instruction_following']),
     },
     {
       provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
       model: 'DeepSeek-V3-0324',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 10,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'instruction_following']),
-    },
-    // New SambaNova models for code route (verified via API)
-    {
-      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
-      model: 'DeepSeek-R1-0528',
-      maxContext: 131072, maxOutputTokens: 4096,
-      supportsTools: false,  // reasoning model, unreliable with tools
-      noThink: false,
-      qualityTier: 1, speedTier: 'slow', contextTier: 'xl', budgetPriority: 10,
-      strengths: new Set(['code', 'instruction_following']),
-    },
-    {
-      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
-      model: 'openai/gpt-oss-120b',
-      maxContext: 131072, maxOutputTokens: 4096,
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
-      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
-    },
-    // New Groq models for code route (all 131K context, verified via API)
-    {
-      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
-      model: 'llama-3.3-70b-versatile',
-      maxContext: 131072, maxOutputTokens: 4096,
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
-      strengths: new Set(['code', 'chat', 'instruction_following', 'tool_use']),
-    },
-    {
-      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
-      model: 'moonshotai/kimi-k2-instruct',
-      maxContext: 131072, maxOutputTokens: 4096,
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'medium', contextTier: 'xl', budgetPriority: 60,
-      strengths: new Set(['code', 'instruction_following', 'long_context', 'tool_use']),
     },
     {
       provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
       model: 'DeepSeek-V3.1',
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 10,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['code', 'instruction_following']),
     },
-    // High-context fallbacks
     {
+      // Preview model — 128K, may have availability gaps
+      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
+      model: 'Llama-4-Maverick-17B-Instruct',
+      maxContext: 131072, maxOutputTokens: 4096,
+      supportsTools: true,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
+      strengths: new Set(['code', 'chat', 'instruction_following']),
+    },
+    {
+      // 50K context fallback — 2 RPM shared Mistral limit
       provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
       model: 'mistral-small-latest',
       maxContext: 50000, maxOutputTokens: 4096,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'medium', contextTier: 'large', budgetPriority: 70,
+      qualityTier: 2, speedTier: 'medium', contextTier: 'large',
       strengths: new Set(['chat', 'instruction_following', 'tool_use']),
     },
+    // ─── Quality tier 3: Specialist/experimental ───────────────────────────────
     {
-      provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
-      model: 'gpt-4.1',
-      maxContext: 16000, maxOutputTokens: 8192,  // 413d at 26K — actual GitHub inference limit unknown, conservative until probed
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'medium', budgetPriority: 80,
-      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
-    },
-    {
-      provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
-      model: 'gpt-4.1-mini',
-      maxContext: 8192, maxOutputTokens: 8192,
-      supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'small', budgetPriority: 80,
-      strengths: new Set(['chat', 'instruction_following', 'tool_use']),
-    },
-    {
-      provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY',
-      model: 'llama3.1-8b',
-      maxContext: 8192, maxOutputTokens: 8192,
+      // Thinking model — good for complex problems, slow and no tools
+      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
+      model: 'Qwen3-235B', noThink: true,
+      maxContext: 65536, maxOutputTokens: 4096,
       supportsTools: false,
-      qualityTier: 4, speedTier: 'instant', contextTier: 'small', budgetPriority: 90,
-      strengths: new Set(['chat']),
+      qualityTier: 3, speedTier: 'slow', contextTier: 'large',
+      strengths: new Set(['code']),
     },
-    // Large-context fallbacks (Gemini and NIM — finite NIM credits, Gemini abundant)
     {
+      // 15 RPM, 1K RPD — lightweight 1M context fallback
       provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.0-flash',
+      model: 'gemini-2.5-flash-lite',
       maxContext: 1048576, maxOutputTokens: 8192,
       supportsTools: true,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 75,
-      strengths: new Set(['code', 'instruction_following', 'tool_use', 'long_context']),
-    },
-    // New Gemini models for code route (verified via API)
-    {
-      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.5-flash',
-      maxContext: 1048576, maxOutputTokens: 65536,
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 75,
-      strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
-    },
-    {
-      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.0-flash-lite',
-      maxContext: 1048576, maxOutputTokens: 8192,
-      supportsTools: true,
-      qualityTier: 3, speedTier: 'instant', contextTier: 'xl', budgetPriority: 75,
-      strengths: new Set(['chat', 'instruction_following']),
-    },
-    {
-      // NIM: finite one-time credit allotment (~1000 initial). Used last-resort for large context.
-      provider: 'nim', baseUrl: 'https://integrate.api.nvidia.com/v1', envKey: 'FREE_NIM_API_KEY',
-      model: 'moonshotai/kimi-k2-instruct',
-      maxContext: 32768, maxOutputTokens: 4096,
-      supportsTools: true,
-      qualityTier: 1, speedTier: 'medium', contextTier: 'large', budgetPriority: 5,
-      strengths: new Set(['code', 'instruction_following', 'long_context']),
-    },
-    {
-      // NIM: Qwen3-235B with thinking disabled — massive context, finite credits
-      provider: 'nim', baseUrl: 'https://integrate.api.nvidia.com/v1', envKey: 'FREE_NIM_API_KEY',
-      model: 'qwen/qwen3-235b-a22b', noThink: true,
-      maxContext: 163000, maxOutputTokens: 4096,
-      supportsTools: false,  // thinking model, unreliable tool parsing
-      qualityTier: 1, speedTier: 'slow', contextTier: 'xl', budgetPriority: 5,
-      strengths: new Set(['code', 'long_context']),
+      qualityTier: 3, speedTier: 'instant', contextTier: 'xl',
+      strengths: new Set(['code', 'instruction_following']),
     },
   ],
   triage: [
     // Fast cheap models for quick classification/extraction tasks
     {
+      // Sub-100ms, abundant quota — first pick for triage
       provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY',
       model: 'llama3.1-8b',
       maxContext: 8192, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 4, speedTier: 'instant', contextTier: 'small', budgetPriority: 90,
+      qualityTier: 4, speedTier: 'instant', contextTier: 'small',
+      strengths: new Set(['chat']),
+    },
+    {
+      // 15 RPM, 1K RPD, 1M context — replaces retired gemini-2.0-flash-lite
+      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
+      model: 'gemini-2.5-flash-lite',
+      maxContext: 1048576, maxOutputTokens: 1024,
+      supportsTools: false,
+      qualityTier: 3, speedTier: 'instant', contextTier: 'xl',
+      strengths: new Set(['chat', 'instruction_following']),
+    },
+    {
+      // 14.4K RPD, 30 RPM — highest daily volume for triage (6K TPM so output stays short)
+      provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY',
+      model: 'llama-3.1-8b-instant',
+      maxContext: 131072, maxOutputTokens: 1024,
+      supportsTools: false,
+      qualityTier: 4, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat']),
     },
     {
@@ -363,7 +484,7 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       model: 'meta-llama/llama-4-scout-17b-16e-instruct',
       maxContext: 131072, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following']),
     },
     {
@@ -371,7 +492,7 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       model: 'llama-3.3-70b-versatile',
       maxContext: 131072, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 1, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'instruction_following']),
     },
     {
@@ -379,31 +500,24 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       model: 'openai/gpt-oss-20b',
       maxContext: 131072, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 3, speedTier: 'fast', contextTier: 'xl', budgetPriority: 60,
+      qualityTier: 3, speedTier: 'fast', contextTier: 'xl',
       strengths: new Set(['chat', 'code']),
-    },
-    {
-      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', envKey: 'FREE_GEMINI_API_KEY',
-      model: 'gemini-2.0-flash-lite',
-      maxContext: 1048576, maxOutputTokens: 1024,
-      supportsTools: false,
-      qualityTier: 3, speedTier: 'instant', contextTier: 'xl', budgetPriority: 75,
-      strengths: new Set(['chat', 'instruction_following']),
     },
     {
       provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY',
       model: 'gpt-4.1-mini',
-      maxContext: 8192, maxOutputTokens: 1024,
+      maxContext: 8000, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 2, speedTier: 'fast', contextTier: 'small', budgetPriority: 80,
+      qualityTier: 2, speedTier: 'fast', contextTier: 'small',
       strengths: new Set(['chat', 'instruction_following']),
     },
     {
+      // 2 RPM shared Mistral limit — use only when others are on cooldown
       provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY',
       model: 'mistral-small-latest',
       maxContext: 50000, maxOutputTokens: 1024,
       supportsTools: false,
-      qualityTier: 2, speedTier: 'medium', contextTier: 'large', budgetPriority: 70,
+      qualityTier: 2, speedTier: 'medium', contextTier: 'large',
       strengths: new Set(['chat', 'instruction_following']),
     },
   ],

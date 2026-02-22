@@ -1,0 +1,25 @@
+# Compiled binaries
+dist/
+
+# Bun build cache
+*.bun-build
+.bun-build
+
+# Dependencies
+node_modules/
+
+# Environment / secrets
+.env
+.env.*
+*.env
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+
+# Logs
+*.log
+/tmp/

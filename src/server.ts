@@ -59,23 +59,66 @@ function checkAuth(req: Request): boolean {
   return allValidKeys.has(token);
 }
 
-// ─── Model name → task type ───────────────────────────────────────────────────
+// ─── Task detection ───────────────────────────────────────────────────────────
 
-function modelToTask(model: string): TaskType {
-  const m = model.toLowerCase();
-  // Explicit task names take priority
+/** Phrases in system prompts that indicate a coding IDE context.
+ *  Keep these specific — broad substrings like 'write a' or 'function' match
+ *  non-code requests and route them to the code pool unnecessarily. */
+const CODE_SYSTEM_SIGNALS = [
+  'coding assistant', 'code completion', 'programming assistant',
+  'software engineer', 'software developer', 'you are a developer',
+  'write code', 'implement', 'debug', 'fix the bug', 'refactor',
+  'codebase', 'repository', 'pull request', 'code review',
+  'type annotation', 'linting', 'unit test', 'test suite',
+];
+
+/** Model name tokens that force triage pool regardless of content */
+const TRIAGE_MODEL_TOKENS = ['haiku', 'gpt-3.5', '-mini', 'flash-lite', '-3b', '-1b'];
+
+/**
+ * Detect the correct task pool from message content + model name hint.
+ *
+ * Priority order:
+ *   1. Explicit task name in model field ('code', 'chat', 'triage')
+ *   2. Cheap/fast model token → triage
+ *   3. Content signals: code blocks, file extensions, coding phrases in system prompt
+ *   4. Model name heuristics as final fallback
+ */
+function detectTask(messages: Array<{ role: string; content: string }>, modelHint: string): TaskType {
+  const m = modelHint.toLowerCase();
+
+  // 1. Explicit task name takes absolute priority
   if (m === 'triage' || m.includes('triage')) return 'triage';
   if (m === 'chat') return 'chat';
   if (m === 'code') return 'code';
-  // Model class heuristics — code-class models
-  if (m.includes('gpt-4') || m.includes('claude-3.5') || m.includes('o1') || m.includes('deepseek') || m.includes('codestral') || m.includes('kimi') || m.includes('qwen3-235') || m.includes('gemini-2.5')) {
+
+  // 2. Cheap/fast model token → triage (quality doesn't matter for these)
+  if (TRIAGE_MODEL_TOKENS.some(tok => m.includes(tok))) return 'triage';
+
+  // 3. Content-aware detection — inspect what the IDE actually sent
+  const systemContent = messages.find(msg => msg.role === 'system')?.content ?? '';
+  const lastUser = messages.filter(msg => msg.role === 'user').at(-1)?.content ?? '';
+  const combined = systemContent + '\n' + lastUser;
+
+  const hasCodeBlock = /```/.test(combined);
+  const hasFileExt = /\.(ts|tsx|js|jsx|py|go|rs|java|cpp|c|rb|swift|kt|cs)\b/.test(combined);
+  const hasCodePhrase = CODE_SYSTEM_SIGNALS.some(s => combined.toLowerCase().includes(s));
+
+  if (hasCodeBlock || hasFileExt || hasCodePhrase) {
     return 'code';
   }
-  // Fast/cheap model overrides — triage class
-  if (m.includes('haiku') || m.includes('gpt-3.5') || m.includes('mini') || m.includes('scout') || m.includes('8b') || m.includes('flash')) {
-    return 'triage';
+
+  // 4. Model name heuristics as final fallback
+  if (
+    m.includes('gpt-4') || m.includes('claude-3.5') || m.includes('o1') ||
+    m.includes('deepseek') || m.includes('codestral') || m.includes('kimi') ||
+    m.includes('qwen3-235') || m.includes('gemini-2.5') || m.includes('gemini-2.0') ||
+    m.includes('scout')
+  ) {
+    return 'code';
   }
-  return 'chat'; // catch-all
+
+  return 'chat';
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -112,7 +155,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
   const lastUser = userMsgs[userMsgs.length - 1]?.content ?? '';
   const prompt = lastUser;
 
-  const task = modelToTask(body.model ?? '');
+  const task = detectTask(messages, body.model ?? '');
   const hasTools = body.tools && body.tools.length > 0;
   console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Task: ${task} | Messages: ${messages.length}${hasTools ? ` | Tools: ${body.tools!.length}` : ''}`);
   const opts: RouteOptions = { messages };
@@ -176,6 +219,8 @@ async function handleOpenAI(req: Request): Promise<Response> {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
+        'x-nimbus-model': result.winnerModel ?? 'unknown',
+        'Access-Control-Expose-Headers': 'x-nimbus-model',
       },
     });
   }
@@ -189,7 +234,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
     return Response.json({ error: { message: msg, type: 'server_error' } }, { status: 503 });
   }
 
-  const model = body.model ?? 'fr-analyze';
+  const model = result.winnerModel ?? body.model ?? 'fr-analyze';
   const message: Record<string, unknown> = { role: 'assistant', content: result.content || null };
   if (result.tool_calls && result.tool_calls.length > 0) {
     message.tool_calls = result.tool_calls;
@@ -206,7 +251,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
       completion_tokens: Math.ceil(result.content.length / 4),
       total_tokens: estimateTokenCount(messages, opts.tools) + Math.ceil(result.content.length / 4),
     },
-    _router: { task, latencyMs: Date.now() - start },
+    _router: { task, model: result.winnerModel, latencyMs: Date.now() - start },
   });
 }
 
@@ -247,7 +292,11 @@ function handleHealth(): Response {
   return Response.json({
     status: 'ok',
     port: PORT,
-    auth: validKeys.size > 0 ? `${validKeys.size} key(s) configured` : 'open (no keys set)',
+    auth: (() => {
+      const configKey = readConfig().keys['ROUTER_AUTH_KEY'];
+      const total = validKeys.size + (configKey ? 1 : 0);
+      return total > 0 ? `${total} key(s) configured` : 'open (no keys set)';
+    })(),
     ...routerStatus(),
     timestamp: new Date().toISOString(),
   });
