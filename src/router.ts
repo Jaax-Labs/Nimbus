@@ -1,19 +1,24 @@
 /**
- * free-router.ts
+ * router.ts
  *
  * Local OpenRouter replacement — routes AI tasks to the best available free provider.
- * Capability-first: always tries the best model, falls back only on 429 / timeout / error.
- *
- * Usage:
- *   import { freeRoute } from './free-router';
- *   const result = await freeRoute('triage', prompt);
- *   const result = await freeRoute('extract', prompt, { maxTokens: 500 });
- *   const result = await freeRoute('analyze', prompt);
+ * Uses score-based routing: each candidate earns a score per request context; highest
+ * score fires first. Falls back through remaining candidates on 429/timeout/error.
  */
 
 import { readConfig, updateConfigSafe } from './config.js';
+import {
+  type TaskType,
+  type ModelProfile,
+  ALL_MODEL_PROFILES,
+  ALL_MODEL_PROFILES_FLAT,
+  loadProbeResults,
+  applyProbeResults,
+  buildBootstrapBudgets,
+} from './profiles.js';
 
-export type TaskType = 'chat' | 'code';
+export type { TaskType, ModelProfile };
+export type ProviderTarget = ModelProfile; // backward compat alias
 
 export interface ToolCall {
   id: string;
@@ -35,47 +40,238 @@ export interface RouteOptions {
   tool_choice?: unknown;
 }
 
-export interface ProviderTarget {
-  provider: string;
-  baseUrl: string;
-  envKey: string;    // env var name
-  model: string;
-  noThink?: boolean; // for Qwen3/thinking models — adds chat_template_kwargs
-  maxContext: number;
+// ─── Startup: apply probe-measured data ──────────────────────────────────────
+
+const _probeResults = loadProbeResults();
+applyProbeResults(ALL_MODEL_PROFILES_FLAT, _probeResults);
+
+// ─── Provider Affinity ───────────────────────────────────────────────────────
+
+const AFFINITY_WINDOW_MS = 5 * 60 * 1000;
+let lastWinner: { envKey: string; at: number } | null = null;
+
+// ─── Escalating Cooldown for Persistent Errors (400s) ────────────────────────
+
+const ERROR_COOLDOWN_LADDER = [5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
+const providerErrorCounts: Map<string, number> = new Map();
+
+// ─── In-Memory Budget Tracking ────────────────────────────────────────────────
+
+export interface ProviderBudget {
+  rpmLimit: number | null;
+  rpdLimit: number | null;
+  tpmLimit: number | null;
+  tpdLimit: number | null;
+  tpmMonthLimit: number | null;
+  rpmRemaining: number | null;
+  rpdRemaining: number | null;
+  tpmRemaining: number | null;
+  tpdRemaining: number | null;
+  tpmMonthRemaining: number | null;
+  retryAfterMs: number | null;
+  lastUpdated: number;
 }
 
-// ─── Provider Registry ────────────────────────────────────────────────────────
-// Ordered by: capability × speed for each task type.
-// Groq keys come from GROQ_API_KEY, NIM from NIM_API_KEY, etc.
-// All provider API keys must be set in .env
+function makeDefaultBudget(defaults: Partial<ProviderBudget>): ProviderBudget {
+  return {
+    rpmLimit: null, rpdLimit: null, tpmLimit: null, tpdLimit: null, tpmMonthLimit: null,
+    rpmRemaining: null, rpdRemaining: null, tpmRemaining: null, tpdRemaining: null, tpmMonthRemaining: null,
+    retryAfterMs: null, lastUpdated: 0,
+    ...defaults,
+  };
+}
 
-// Benchmark evidence (Feb 21 2026, standardized TypeScript retry function):
-// Quality Tier 1: SambaNova DeepSeek-V3.2 (3.2s), Mistral codestral (4.2s),
-//                 Groq GPT-OSS-120B (1.5s), SambaNova GPT-OSS-120B (4.2s),
-//                 GitHub GPT-4.1-mini (1.7s)
-// Quality Tier 2: SambaNova DeepSeek-V3.1 (1.6s), Groq Scout-17B (1.2s),
-//                 Mistral small (1.8s), SambaNova DeepSeek-V3-0324 (1.5s)
-// Quality Tier 3: Cerebras llama3.1-8b (0.4s), SambaNova Qwen3-235B (3.8s)
-// Quality Tier 4: HF Llama-3.1-8B (broken), NIM Qwen3-235B (null content)
-//
-// Strategy: code = quality-first (best model fires first, longer stagger)
-//           chat = speed-first (fastest model fires first)
-const ROUTES: Record<TaskType, ProviderTarget[]> = {
-  chat: [
-    { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'meta-llama/llama-4-scout-17b-16e-instruct', maxContext: 128000 },
-    { provider: 'cerebras', baseUrl: 'https://api.cerebras.ai/v1', envKey: 'FREE_CEREBRAS_API_KEY', model: 'llama3.1-8b', maxContext: 128000 },
-    { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'openai/gpt-oss-120b', maxContext: 128000 },
-    { provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY', model: 'mistral-small-latest', maxContext: 128000 },
-    { provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY', model: 'gpt-4.1-mini', maxContext: 8192 },
-  ],
-  code: [
-    { provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY', model: 'DeepSeek-V3.2', maxContext: 128000 },
-    { provider: 'mistral', baseUrl: 'https://api.mistral.ai/v1', envKey: 'FREE_MISTRAL_API_KEY', model: 'codestral-latest', maxContext: 256000 },
-    { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', envKey: 'FREE_GROQ_API_KEY', model: 'openai/gpt-oss-120b', maxContext: 128000 },
-    { provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY', model: 'DeepSeek-V3.1', maxContext: 128000 },
-    { provider: 'github', baseUrl: 'https://models.inference.ai.azure.com', envKey: 'FREE_GITHUB_API_KEY', model: 'gpt-4.1-mini', maxContext: 8192 },
-  ]
+const BASE_BOOTSTRAP: Record<string, Partial<ProviderBudget>> = {
+  FREE_GROQ_API_KEY:      { rpdLimit: 1000,  tpmLimit: 8000,  rpdRemaining: 1000,  tpmRemaining: 8000 },
+  FREE_CEREBRAS_API_KEY:  { rpmLimit: 30, rpdLimit: 14400, tpmLimit: 60000, tpdLimit: 1000000, rpmRemaining: 30, rpdRemaining: 14400, tpmRemaining: 60000, tpdRemaining: 1000000 },
+  FREE_MISTRAL_API_KEY:   { rpmLimit: 60, tpmLimit: 50000, tpmMonthLimit: 4000000, rpmRemaining: 60, tpmRemaining: 50000, tpmMonthRemaining: 4000000 },
+  FREE_SAMBANOVA_API_KEY: { rpdLimit: 20, tpdLimit: 200000, rpdRemaining: 20, tpdRemaining: 200000 },
+  FREE_GITHUB_API_KEY:    { rpdLimit: 1000, tpdLimit: 1000000, rpdRemaining: 1000, tpdRemaining: 1000000 },
+  // NIM: finite one-time credit allotment — tracked via RPM only (no RPD header)
+  FREE_NIM_API_KEY:       { rpmLimit: 40, rpmRemaining: 40 },
+  // Gemini: 15 RPM, 1K RPD, 250K TPM free tier
+  FREE_GEMINI_API_KEY:    { rpmLimit: 15, rpdLimit: 1000, tpmLimit: 250000, rpmRemaining: 15, rpdRemaining: 1000, tpmRemaining: 250000 },
 };
+
+const probeBudgets = buildBootstrapBudgets(_probeResults);
+const BOOTSTRAP_BUDGETS: Record<string, ProviderBudget> = Object.fromEntries(
+  Object.entries(BASE_BOOTSTRAP).map(([envKey, base]) => {
+    const probeData = probeBudgets.get(envKey);
+    const merged: Partial<ProviderBudget> = { ...base };
+    if (probeData) {
+      if (probeData.rpmLimit !== undefined) { merged.rpmLimit = probeData.rpmLimit; merged.rpmRemaining = probeData.rpmLimit ?? undefined; }
+      if (probeData.rpdLimit !== undefined) { merged.rpdLimit = probeData.rpdLimit; merged.rpdRemaining = probeData.rpdLimit ?? undefined; }
+      if (probeData.tpmLimit !== undefined) { merged.tpmLimit = probeData.tpmLimit; merged.tpmRemaining = probeData.tpmLimit ?? undefined; }
+      if (probeData.tpdLimit !== undefined) { merged.tpdLimit = probeData.tpdLimit; merged.tpdRemaining = probeData.tpdLimit ?? undefined; }
+      if (probeData.tpmMonthLimit !== undefined) { merged.tpmMonthLimit = probeData.tpmMonthLimit; merged.tpmMonthRemaining = probeData.tpmMonthLimit ?? undefined; }
+    }
+    return [envKey, makeDefaultBudget(merged)];
+  })
+);
+
+const providerBudgets: Map<string, ProviderBudget> = new Map(
+  Object.entries(BOOTSTRAP_BUDGETS).map(([k, v]) => [k, { ...v }])
+);
+
+// ─── Header Parsing ──────────────────────────────────────────────────────────
+
+function parseDurationMs(s: string): number {
+  let ms = 0;
+  const mMatch = s.match(/([\d.]+)m(?!s)/);
+  const sMatch = s.match(/([\d.]+)s/);
+  const msMatch = s.match(/([\d.]+)ms/);
+  if (mMatch) ms += parseFloat(mMatch[1]) * 60000;
+  if (sMatch) ms += parseFloat(sMatch[1]) * 1000;
+  if (msMatch) ms += parseFloat(msMatch[1]);
+  return ms || 0;
+}
+
+function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null;
+  const n = Number(header);
+  if (!isNaN(n)) {
+    if (n > 1_000_000_000) return n * 1000;
+    return Date.now() + n * 1000;
+  }
+  const d = Date.parse(header);
+  if (!isNaN(d)) return d;
+  const ms = parseDurationMs(header);
+  if (ms > 0) return Date.now() + ms;
+  return null;
+}
+
+function h(headers: Headers, name: string): number | null {
+  const v = headers.get(name);
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+function parseRateLimitHeaders(provider: string, envKey: string, headers: Headers): void {
+  const budget = providerBudgets.get(envKey);
+  if (!budget) return;
+
+  switch (provider) {
+    case 'groq': {
+      budget.rpdLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpdLimit;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpmLimit;
+      budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpdRemaining;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpmRemaining;
+      const resetTokens = headers.get('x-ratelimit-reset-tokens');
+      if (resetTokens) {
+        const ms = parseDurationMs(resetTokens);
+        if (ms > 0 && ms < 120000) budget.retryAfterMs = Date.now() + ms;
+      }
+      break;
+    }
+    case 'cerebras': {
+      budget.rpmLimit = h(headers, 'x-ratelimit-limit-requests-minute') ?? budget.rpmLimit;
+      budget.rpdLimit = h(headers, 'x-ratelimit-limit-requests-day') ?? budget.rpdLimit;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens-minute') ?? budget.tpmLimit;
+      budget.tpdLimit = h(headers, 'x-ratelimit-limit-tokens-day') ?? budget.tpdLimit;
+      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-requests-minute') ?? budget.rpmRemaining;
+      budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests-day') ?? budget.rpdRemaining;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens-minute') ?? budget.tpmRemaining;
+      budget.tpdRemaining = h(headers, 'x-ratelimit-remaining-tokens-day') ?? budget.tpdRemaining;
+      break;
+    }
+    case 'mistral': {
+      budget.rpmLimit = h(headers, 'x-ratelimit-limit-req-minute') ?? budget.rpmLimit;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens-minute') ?? budget.tpmLimit;
+      budget.tpmMonthLimit = h(headers, 'x-ratelimit-limit-tokens-month') ?? budget.tpmMonthLimit;
+      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-req-minute') ?? budget.rpmRemaining;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens-minute') ?? budget.tpmRemaining;
+      budget.tpmMonthRemaining = h(headers, 'x-ratelimit-remaining-tokens-month') ?? budget.tpmMonthRemaining;
+      break;
+    }
+    case 'sambanova': {
+      budget.rpdLimit = h(headers, 'x-ratelimit-limit-requests-day') ?? budget.rpdLimit;
+      budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests-day') ?? budget.rpdRemaining;
+      budget.tpdLimit = h(headers, 'x-ratelimit-limit-tokens-day') ?? budget.tpdLimit;
+      budget.tpdRemaining = h(headers, 'x-ratelimit-remaining-tokens-day') ?? budget.tpdRemaining;
+      const resetDay = headers.get('x-ratelimit-reset-requests-day');
+      if (resetDay) {
+        const ts = Number(resetDay);
+        if (!isNaN(ts) && ts > 1e9 && ts < 1e12) budget.retryAfterMs = ts * 1000;
+      }
+      break;
+    }
+    case 'github': {
+      budget.rpdLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpdLimit;
+      budget.tpdLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpdLimit;
+      budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpdRemaining;
+      budget.tpdRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpdRemaining;
+      break;
+    }
+    case 'nim': {
+      budget.rpmLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpmLimit;
+      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpmRemaining;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpmLimit;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpmRemaining;
+      const retryAfterNim = headers.get('retry-after');
+      if (retryAfterNim) budget.retryAfterMs = parseRetryAfter(retryAfterNim);
+      break;
+    }
+    case 'gemini': {
+      budget.rpmLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpmLimit;
+      budget.rpdLimit = h(headers, 'x-ratelimit-limit-requests-day') ?? budget.rpdLimit;
+      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpmLimit;
+      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpmRemaining;
+      budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests-day') ?? budget.rpdRemaining;
+      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpmRemaining;
+      const retryAfterGemini = headers.get('retry-after');
+      if (retryAfterGemini) budget.retryAfterMs = parseRetryAfter(retryAfterGemini);
+      break;
+    }
+  }
+
+  budget.lastUpdated = Date.now();
+}
+
+// ─── Score-Based Routing ──────────────────────────────────────────────────────
+
+interface RequestContext {
+  promptTokens: number;
+  maxTokens: number;
+  hasTools: boolean;
+  toolCount: number;
+  toolTokens: number;  // token cost of the tool schemas themselves
+  task: TaskType;
+  conversationTurns: number;
+}
+
+/**
+ * Score a model profile against a request context.
+ * Returns -Infinity if the model is a hard mismatch.
+ * Higher score = better fit; fires first in the staggered race.
+ */
+export function scoreCandidate(profile: ModelProfile, ctx: RequestContext): number {
+  if (ctx.hasTools && !profile.supportsTools) return -Infinity;
+  // Reject providers where tool schemas eat >40% of context — they'd be stripped,
+  // and a model trained on tool-use will hallucinate tool syntax as plain text instead.
+  if (ctx.hasTools && ctx.toolTokens > 0 && (ctx.toolTokens / profile.maxContext) > 0.4) return -Infinity;
+
+  let score = 0;
+
+  score += (5 - profile.qualityTier) * 10;
+  score += profile.budgetPriority * 0.3;
+
+  const required = ctx.promptTokens + ctx.maxTokens;
+  const headroomRatio = (profile.maxContext - required) / profile.maxContext;
+  if (headroomRatio >= 0.5) score += 20;
+  else if (headroomRatio >= 0.25) score += 10;
+  else if (headroomRatio >= 0.1) score += 5;
+
+  if (ctx.task === 'chat') {
+    const speedBonus: Record<string, number> = { instant: 10, fast: 7, medium: 3, slow: 0 };
+    score += speedBonus[profile.speedTier] ?? 0;
+  }
+
+  if (profile.strengths.has(ctx.task)) score += 10;
+  if (ctx.hasTools && profile.strengths.has('tool_use')) score += 10;
+
+  return score;
+}
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
@@ -86,38 +282,60 @@ const USER_AGENTS = [
 const INSTANCE_USER_AGENT = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
 
 // ─── Core fetch ───────────────────────────────────────────────────────────────
+
 async function callProvider(
-  target: ProviderTarget,
+  target: ModelProfile,
   messages: Array<{ role: string; content: string }>,
   maxTokens: number,
   timeoutMs: number,
   apiKeys: Record<string, string>,
   tools?: unknown[],
   toolChoice?: unknown,
+  externalSignal?: AbortSignal,
 ): Promise<ProviderResponse> {
   const apiKey = apiKeys[target.envKey];
   if (!apiKey) throw new Error(`Missing API key for ${target.envKey}`);
+
+  // ─── Tool Filtering ───────────────────────────────────────────────────────
+  let effectiveTools = tools;
+  let effectiveToolChoice = toolChoice;
+
+  if (tools && tools.length > 0) {
+    if (!target.supportsTools) {
+      effectiveTools = undefined;
+      effectiveToolChoice = undefined;
+      console.log(`[🔧 Filter] Stripped ${tools.length} tool(s) from ${target.provider}/${target.model} (no tool support)`);
+    } else {
+      const toolTokens = Math.ceil(JSON.stringify(tools).length / 3.5);
+      const overhead = toolTokens / target.maxContext;
+      if (overhead > 0.40) {
+        effectiveTools = undefined;
+        effectiveToolChoice = undefined;
+        console.log(`[🔧 Filter] Stripped tools — ${Math.round(overhead * 100)}% context overhead on ${target.provider}/${target.model}`);
+      }
+    }
+  }
 
   const body: Record<string, unknown> = {
     model: target.model,
     messages,
     max_tokens: maxTokens,
-    stream: false, // explicitly disable streaming — some providers (SambaNova) default to SSE
+    stream: false,
   };
 
-  // Forward tool calling fields when present
-  if (tools && tools.length > 0) {
-    body.tools = tools;
-    if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  if (effectiveTools && effectiveTools.length > 0) {
+    body.tools = effectiveTools;
+    if (effectiveToolChoice !== undefined) body.tool_choice = effectiveToolChoice;
   }
 
-  // Qwen3 and other NIM thinking models need no-think mode for fast responses
   if (target.noThink) {
     body.chat_template_kwargs = { thinking_mode: 'no-think' };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = externalSignal
+    ? AbortSignal.any([timeoutSignal, externalSignal])
+    : timeoutSignal;
 
   try {
     const res = await fetch(`${target.baseUrl}/chat/completions`, {
@@ -128,7 +346,7 @@ async function callProvider(
         'User-Agent': INSTANCE_USER_AGENT,
       },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal,
     });
 
     if (res.status === 401 || res.status === 403) {
@@ -142,11 +360,37 @@ async function callProvider(
     }
 
     if (res.status === 429) {
+      const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
+      const cooldownUntil = retryAfter ?? Date.now() + 60000;
       updateConfigSafe((config) => {
-        config.cooldowns[target.envKey] = Date.now() + 60000;
+        config.cooldowns[target.envKey] = cooldownUntil;
       });
-      console.log(`[💤 Sleepy] 429 Rate limit mapped for ${target.provider}. Cooldown initiated.`);
+      parseRateLimitHeaders(target.provider, target.envKey, res.headers);
+      console.log(`[💤 Sleepy] 429 Rate limit mapped for ${target.provider}. Cooldown until ${new Date(cooldownUntil).toISOString()}.`);
       throw new Error(`429 rate limit: ${target.provider}/${target.model}`);
+    }
+
+    if (res.status === 413) {
+      const budget = providerBudgets.get(target.envKey);
+      if (budget) {
+        budget.tpmRemaining = 0;
+        budget.retryAfterMs = Date.now() + 30000;
+        budget.lastUpdated = Date.now();
+      }
+      console.log(`[📦 Too Large] 413 from ${target.provider}/${target.model}. Short cooldown.`);
+      throw new Error(`413 payload too large: ${target.provider}/${target.model}`);
+    }
+
+    if (res.status === 400) {
+      const errBody = await res.text();
+      const errorCount = (providerErrorCounts.get(target.envKey) ?? 0) + 1;
+      providerErrorCounts.set(target.envKey, errorCount);
+      const cooldownMs = ERROR_COOLDOWN_LADDER[Math.min(errorCount - 1, ERROR_COOLDOWN_LADDER.length - 1)];
+      updateConfigSafe((config) => {
+        config.cooldowns[target.envKey] = Date.now() + cooldownMs;
+      });
+      console.log(`[🔥 Broken] 400 from ${target.provider}/${target.model} (strike ${errorCount}, cooldown ${cooldownMs / 60000}m) - ${errBody.slice(0, 100)}`);
+      throw new Error(`400 bad request: ${target.provider}/${target.model}: ${errBody.slice(0, 200)}`);
     }
 
     if (!res.ok) {
@@ -154,6 +398,12 @@ async function callProvider(
       console.log(`[Router] HTTP ${res.status} from ${target.provider}/${target.model} - ${errBody.slice(0, 100)}`);
       throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 200)}`);
     }
+
+    if (providerErrorCounts.has(target.envKey)) {
+      providerErrorCounts.delete(target.envKey);
+    }
+
+    parseRateLimitHeaders(target.provider, target.envKey, res.headers);
 
     const data = await res.json() as {
       choices: Array<{
@@ -168,7 +418,6 @@ async function callProvider(
     const msg = data.choices?.[0]?.message;
     if (!msg) throw new Error('Empty response from provider');
 
-    // If the model returned tool_calls, pass them through directly
     if (msg.tool_calls && msg.tool_calls.length > 0) {
       console.log(`[🔧 Tools] ${target.provider}/${target.model} returned ${msg.tool_calls.length} tool call(s)`);
       return {
@@ -177,52 +426,42 @@ async function callProvider(
       };
     }
 
-    // Thinking models put final answer in content (after enough tokens),
-    // intermediate in reasoning_content. We always want the final content.
     const raw = msg.content ?? msg.reasoning_content ?? '';
     if (!raw.trim()) throw new Error('Empty content in response');
 
-    // Strip <think>...</think> blocks (Qwen3, DeepSeek-R1 on Groq include these inline)
     const content = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     if (!content) throw new Error('Response was all thinking, no final content');
 
     return { content };
-  } finally {
-    clearTimeout(timer);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw err;
   }
 }
 
-export function estimateTokenCount(messages: Array<{ role: string; content: string }>): number {
+export function estimateTokenCount(messages: Array<{ role: string; content: string }>, tools?: unknown[]): number {
   const combinedText = messages.map(m => m.content).join('\n\n');
-  // Brutal but effective zero-dependency heuristic: ~3.5 chars per token
-  return Math.ceil(combinedText.length / 3.5);
+  const toolsText = tools ? JSON.stringify(tools) : '';
+  return Math.ceil((combinedText.length + toolsText.length) / 3.5);
 }
 
 // ─── Public interface ─────────────────────────────────────────────────────────
 
-/**
- * Route a task to the best available free LLM provider.
- *
- * @param task     - Task type determines model priority: triage | extract | analyze
- * @param prompt   - User prompt
- * @param options  - maxTokens, systemPrompt, timeoutMs
- * @returns        - Model response text
- * @throws         - Error if all providers exhausted
- */
 export async function freeRoute(
   task: TaskType,
   prompt: string,
   options: RouteOptions = {},
-  apiKeys: Record<string, string> = {}, // Added for hot-reloading
+  apiKeys: Record<string, string> = {},
+  _retried = false,
 ): Promise<ProviderResponse> {
   const {
-    maxTokens = task === 'chat' ? 500 : 4096,
+    maxTokens = task === 'code' ? 4096 : 500,
     systemPrompt,
-    timeoutMs = task === 'chat' ? 5_000 : 25_000,
+    timeoutMs = task === 'code' ? 25_000 : 5_000,
   } = options;
 
-  // If full conversation history was passed (from /v1/chat/completions), use it directly.
-  // Otherwise construct a simple [system?, user] array from prompt + systemPrompt.
   const messages: Array<{ role: string; content: string }> = options.messages
     ? options.messages
     : (() => {
@@ -232,38 +471,113 @@ export async function freeRoute(
         return msgs;
       })();
 
-  const promptTokens = estimateTokenCount(messages);
+  const promptTokens = estimateTokenCount(messages, options.tools);
   const requiredTokens = promptTokens + maxTokens;
+  const hasTools = !!(options.tools && options.tools.length > 0);
+  const toolCount = options.tools?.length ?? 0;
+  const toolTokens = options.tools ? Math.ceil(JSON.stringify(options.tools).length / 3.5) : 0;
+
+  const reqCtx: RequestContext = {
+    promptTokens,
+    maxTokens,
+    hasTools,
+    toolCount,
+    toolTokens,
+    task,
+    conversationTurns: messages.filter(m => m.role === 'user').length,
+  };
 
   const config = readConfig();
   const now = Date.now();
 
-  const validCandidates = _activeRoutes[task].filter(target => {
+  // Step 1: Hard filter
+  const hardFiltered = _activeRoutes[task].filter(target => {
     if (config.deadKeys.includes(target.envKey)) return false;
     const cooldownExpiry = config.cooldowns[target.envKey] || 0;
     if (now < cooldownExpiry) return false;
-    return requiredTokens <= target.maxContext;
+    if (requiredTokens > target.maxContext) return false;
+
+    const budget = providerBudgets.get(target.envKey);
+    if (budget) {
+      if (budget.rpdRemaining === 0) return false;
+      if (budget.tpdRemaining !== null && budget.tpdRemaining < requiredTokens) return false;
+      if (budget.tpmRemaining !== null && budget.tpmRemaining < requiredTokens
+          && (now - budget.lastUpdated) < 65000) return false;
+      if (budget.tpmMonthRemaining === 0) return false;
+      if (budget.retryAfterMs && now < budget.retryAfterMs) return false;
+    }
+
+    return true;
   });
 
-  console.log(`[Router] Task: ${task}, Prompt Tokens: ${promptTokens}, Valid Candidates: ${validCandidates.map(c => c.provider).join(', ')}`);
+  // Step 2: Score and sort descending
+  const scored = hardFiltered
+    .map(profile => ({ profile, score: scoreCandidate(profile, reqCtx) }))
+    .filter(c => c.score !== -Infinity)
+    .sort((a, b) => b.score - a.score);
+
+  // Step 3: Affinity re-sort
+  const affinityEnvKey = lastWinner && (now - lastWinner.at) < AFFINITY_WINDOW_MS
+    ? lastWinner.envKey : null;
+
+  if (affinityEnvKey) {
+    scored.sort((a, b) => {
+      const aMatch = a.profile.envKey === affinityEnvKey ? 0 : 1;
+      const bMatch = b.profile.envKey === affinityEnvKey ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }
+
+  const validCandidates = scored.map(c => c.profile);
+
+  const affinityNote = affinityEnvKey && validCandidates[0]?.envKey === affinityEnvKey
+    ? ` (affinity: ${affinityEnvKey})` : '';
+  const scoreNote = scored.length > 0
+    ? ` | Scores: ${scored.slice(0, 3).map(c => `${c.profile.model}:${Math.round(c.score)}`).join(', ')}${scored.length > 3 ? '…' : ''}`
+    : '';
+  console.log(`[Router] Task: ${task}, Prompt: ${promptTokens}t, Required: ${requiredTokens}t${hasTools ? `, Tools: ${toolCount}` : ''}, Candidates: ${validCandidates.length}${affinityNote}${scoreNote}`);
 
   if (validCandidates.length === 0) {
+    const allCandidates = _activeRoutes[task].filter(target => {
+      if (config.deadKeys.includes(target.envKey)) return false;
+      if (requiredTokens > target.maxContext) return false;
+      return true;
+    });
+    if (allCandidates.length > 0) {
+      const soonest = allCandidates.reduce((best, target) => {
+        const cooldown = config.cooldowns[target.envKey] || 0;
+        const budget = providerBudgets.get(target.envKey);
+        const retryAt = budget?.retryAfterMs || 0;
+        const waitUntil = Math.max(cooldown, retryAt);
+        const waitMs = Math.max(0, waitUntil - now);
+        return waitMs < best.waitMs ? { target, waitMs } : best;
+      }, { target: allCandidates[0], waitMs: Infinity });
+
+      if (!_retried && soonest.waitMs > 0 && soonest.waitMs <= 90_000) {
+        console.log(`[⏳ Waiting] No providers ready. Waiting ${Math.ceil(soonest.waitMs / 1000)}s for ${soonest.target.provider} to recover...`);
+        await new Promise(resolve => setTimeout(resolve, soonest.waitMs + 500));
+        return freeRoute(task, prompt, options, apiKeys, true);
+      }
+    }
+
     throw new Error(`No available providers for task "${task}" with context size ${requiredTokens}`);
   }
 
   const errors: string[] = [];
+  const raceController = new AbortController();
 
   const promises = validCandidates.map(async (target, index) => {
-    // Stagger delay: code tasks get 2s (quality models need runway), chat gets 800ms (speed)
     const baseStagger = task === 'code' ? 2000 : 800;
     const staggerDelay = baseStagger + Math.floor(Math.random() * 400);
 
-    // Wait for our turn in the stagger sequence
     if (index > 0) {
       await new Promise(resolve => setTimeout(resolve, index * staggerDelay));
     }
 
-    // Double-check cooldown AFTER the wait, in case a faster concurrent request just tripped a 429
+    if (raceController.signal.aborted) {
+      throw new DOMException('Race already won', 'AbortError');
+    }
+
     const currentConfig = readConfig();
     const cooldownExpiry = currentConfig.cooldowns[target.envKey] || 0;
     if (Date.now() < cooldownExpiry || currentConfig.deadKeys.includes(target.envKey)) {
@@ -273,78 +587,108 @@ export async function freeRoute(
 
     try {
       console.log(`[⚡ Turbo] Firing speculative request to ${target.provider}/${target.model}...`);
-      const res = await callProvider(target, messages, maxTokens, timeoutMs, apiKeys, options.tools, options.tool_choice);
+      const res = await callProvider(target, messages, maxTokens, timeoutMs, apiKeys, options.tools, options.tool_choice, raceController.signal);
       console.log(`[☁️  Nimbus] Success: ${target.provider}/${target.model}`);
-      return res;
+      return { res, winner: target };
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`[${target.provider}/${target.model}] ${msg}`);
-      throw err; // Must throw so Promise.any knows this specific promise failed
+      throw err;
     }
   });
 
-  // Code tasks get longer global timeout (quality models need 4-5s)
   const GLOBAL_TIMEOUT_MS = task === 'code' ? 30000 : 8000;
 
-  // Create a promise that strictly rejects after the timeout
   const globalTimeout = new Promise<never>((_, reject) => {
     setTimeout(() => reject(new Error(`503_TIMEOUT: All providers hung or failed to respond within ${GLOBAL_TIMEOUT_MS / 1000}s`)), GLOBAL_TIMEOUT_MS);
   });
 
   try {
-    // Race the staggered provider promises against the global timeout
-    let result = await Promise.race([
+    const { res: result, winner } = await Promise.race([
       Promise.any(promises),
       globalTimeout
-    ]);
+    ]) as { res: ProviderResponse; winner: ModelProfile };
+
+    raceController.abort();
+    lastWinner = { envKey: winner.envKey, at: Date.now() };
 
     const hadDeadKey = errors.some(e => e.includes('DEAD_KEY'));
     if (hadDeadKey && !result.tool_calls) {
       result.content += '\n\n// ⚠️ FreeRouter Warning: One of your API keys has expired. Run "free-router setup" to update it.';
     }
 
-    console.log(`[🟢 SUCCESS] Routed successfully via ${validCandidates[0].provider} (or fastest staggered fallback).`);
+    console.log(`[🟢 SUCCESS] Routed via ${winner.provider}/${winner.model}${winner.envKey === affinityEnvKey ? ' (affinity hit)' : ''}`);
     return result;
   } catch (aggregateErr) {
+    raceController.abort();
+    lastWinner = null;
     const isTimeout = aggregateErr instanceof Error && aggregateErr.message.includes('503_TIMEOUT');
     if (isTimeout) {
-      throw aggregateErr; // Throw the clean 503 timeout
+      throw aggregateErr;
     }
     throw new Error(`All providers failed for task "${task}":\n${errors.join('\n')}`);
   }
 }
 
-/**
- * Convenience wrappers for specific task types.
- */
 export const chatRoute = (prompt: string, opts?: RouteOptions) => freeRoute('chat', prompt, opts);
 export const codeRoute = (prompt: string, opts?: RouteOptions) => freeRoute('code', prompt, opts);
 
-/**
- * Returns current cooldown state — useful for health checks.
- */
-export function routerStatus(): Record<string, { cooledUntil: string }> {
-  const out: Record<string, { cooledUntil: string }> = {};
+export function routerStatus() {
+  const cooldowns: Record<string, { cooledUntil: string }> = {};
   const config = readConfig();
   for (const [envKey, until] of Object.entries(config.cooldowns)) {
     if (Date.now() < until) {
-      out[envKey] = { cooledUntil: new Date(until).toISOString() };
+      cooldowns[envKey] = { cooledUntil: new Date(until).toISOString() };
     }
   }
-  return out;
+
+  const budgets: Record<string, {
+    rpdRemaining: number | null;
+    tpmRemaining: number | null;
+    tpdRemaining: number | null;
+    tpmMonthRemaining: number | null;
+    staleSec: number;
+  }> = {};
+  const now = Date.now();
+  for (const [k, b] of providerBudgets.entries()) {
+    budgets[k] = {
+      rpdRemaining: b.rpdRemaining,
+      tpmRemaining: b.tpmRemaining,
+      tpdRemaining: b.tpdRemaining,
+      tpmMonthRemaining: b.tpmMonthRemaining,
+      staleSec: b.lastUpdated ? Math.round((now - b.lastUpdated) / 1000) : -1,
+    };
+  }
+
+  const affinity = lastWinner && (Date.now() - lastWinner.at) < AFFINITY_WINDOW_MS
+    ? { envKey: lastWinner.envKey, ageSec: Math.round((Date.now() - lastWinner.at) / 1000) }
+    : null;
+
+  return { cooldowns, budgets, affinity };
 }
 
 // ─── Test-only infrastructure ─────────────────────────────────────────────────
-// Allows the E2E test suite to rewire ROUTES to point at a mock provider server
-// without monkey-patching or modifying production code paths.
 
-let _activeRoutes: Record<TaskType, ProviderTarget[]> = ROUTES;
+let _activeRoutes: Record<TaskType, ModelProfile[]> = ALL_MODEL_PROFILES;
 
-export function _testSetRoutes(newRoutes: Record<TaskType, ProviderTarget[]>) {
+export function _testSetRoutes(newRoutes: Record<TaskType, ModelProfile[]>) {
   if (process.env.NODE_ENV !== 'test') throw new Error('_testSetRoutes is test-only');
   _activeRoutes = newRoutes;
 }
 
 export function _testResetRoutes() {
-  _activeRoutes = ROUTES;
+  _activeRoutes = ALL_MODEL_PROFILES;
+}
+
+export function _testResetBudgets() {
+  if (process.env.NODE_ENV !== 'test') throw new Error('_testResetBudgets is test-only');
+  providerBudgets.clear();
+  for (const [k, v] of Object.entries(BOOTSTRAP_BUDGETS)) {
+    providerBudgets.set(k, { ...v });
+  }
+  providerErrorCounts.clear();
+  lastWinner = null;
 }

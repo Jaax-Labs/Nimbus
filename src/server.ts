@@ -28,7 +28,7 @@
  */
 
 // Bun automatically loads .env at startup — no dotenv package needed.
-import { freeRoute, routerStatus, type TaskType, type RouteOptions, type ProviderResponse } from './router.js';
+import { freeRoute, routerStatus, estimateTokenCount, type TaskType, type RouteOptions, type ProviderResponse } from './router.js';
 import { readConfig, writeConfig, updateConfigSafe, CONFIG_DIR, CONFIG_FILE, type RouterConfig } from './config.js';
 import { runSetupWizard } from './setup.js';
 import * as crypto from 'crypto';
@@ -63,10 +63,19 @@ function checkAuth(req: Request): boolean {
 
 function modelToTask(model: string): TaskType {
   const m = model.toLowerCase();
-  if (m.includes('gpt-4') || m.includes('claude-3.5') || m.includes('o1') || m.includes('deepseek') || m === 'code') {
+  // Explicit task names take priority
+  if (m === 'triage' || m.includes('triage')) return 'triage';
+  if (m === 'chat') return 'chat';
+  if (m === 'code') return 'code';
+  // Model class heuristics — code-class models
+  if (m.includes('gpt-4') || m.includes('claude-3.5') || m.includes('o1') || m.includes('deepseek') || m.includes('codestral') || m.includes('kimi') || m.includes('qwen3-235') || m.includes('gemini-2.5')) {
     return 'code';
   }
-  return 'chat'; // Catch-all for gpt-3.5, haiku, llama-3, etc.
+  // Fast/cheap model overrides — triage class
+  if (m.includes('haiku') || m.includes('gpt-3.5') || m.includes('mini') || m.includes('scout') || m.includes('8b') || m.includes('flash')) {
+    return 'triage';
+  }
+  return 'chat'; // catch-all
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -193,9 +202,9 @@ async function handleOpenAI(req: Request): Promise<Response> {
     model,
     choices: [{ index: 0, message, finish_reason: result.tool_calls ? 'tool_calls' : 'stop' }],
     usage: {
-      prompt_tokens: Math.ceil(prompt.length / 4),
+      prompt_tokens: estimateTokenCount(messages, opts.tools),
       completion_tokens: Math.ceil(result.content.length / 4),
-      total_tokens: Math.ceil((prompt.length + result.content.length) / 4),
+      total_tokens: estimateTokenCount(messages, opts.tools) + Math.ceil(result.content.length / 4),
     },
     _router: { task, latencyMs: Date.now() - start },
   });
@@ -220,8 +229,8 @@ async function handleRoute(req: Request): Promise<Response> {
   if (!task || !prompt) {
     return Response.json({ error: 'Missing required fields: task, prompt' }, { status: 400 });
   }
-  if (!['chat', 'code'].includes(task)) {
-    return Response.json({ error: 'task must be: chat | code' }, { status: 400 });
+  if (!['triage', 'chat', 'code'].includes(task)) {
+    return Response.json({ error: 'task must be: triage | chat | code' }, { status: 400 });
   }
 
   const start = Date.now();
@@ -239,7 +248,7 @@ function handleHealth(): Response {
     status: 'ok',
     port: PORT,
     auth: validKeys.size > 0 ? `${validKeys.size} key(s) configured` : 'open (no keys set)',
-    cooldowns: routerStatus(),
+    ...routerStatus(),
     timestamp: new Date().toISOString(),
   });
 }
