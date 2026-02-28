@@ -148,7 +148,7 @@ Built a zero-dependency local proxy called Nimbus that aggregates free API tiers
 - Fireworks (Kimi K2, DeepSeek V3.2): 60 RPM
 - SambaNova (DeepSeek V3 + R1): 30 RPM
 - Mistral (Codestral, devstral): free tier
-- Plus AI21, Cloudflare Workers AI, GitHub Models
+- Plus AI21, Cohere, GitHub Models
 
 It runs on localhost:7766 and exposes a single OpenAI-compatible endpoint.
 

@@ -55,8 +55,7 @@ Most developers pay $20/month for Cursor Pro and still hit limits. The big AI la
 | **Mistral** | Codestral, devstral | 256K | Free tier | ~$75/mo |
 | **GitHub** | GPT-4.1 | 8K | 150 req/day | ~$50/mo |
 | **AI21** | Jamba 256K | 256K | Free tier | ~$30/mo |
-| **Cloudflare** | Qwen 2.5 Coder 32B | 32K | 10K req/day | ~$20/mo |
-| | | | **Total** | **~$975/mo** |
+| | | | **Total** | **~$955/mo** |
 
 Nimbus races all of them against each other on every request and takes whichever responds first.
 

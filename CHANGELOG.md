@@ -5,7 +5,7 @@ All notable changes to Nimbus are documented here.
 ## [1.0.0] – 2026-02-28 — Public Launch
 
 ### Added
-- **9 free provider integrations**: Groq, Cerebras, Gemini, Fireworks, SambaNova, Mistral, GitHub Models, AI21, Cloudflare
+- **9 free provider integrations**: Groq, Cerebras, Gemini, Fireworks, SambaNova, Mistral, GitHub Models, AI21, Cohere
 - **Concurrent speculative execution**: jittered `Promise.any()` stagger across providers — always returns the fastest successful response
 - **Interactive setup wizard**: walks through each provider one at a time, opens signup page, saves keys automatically
 - **Quality-first routing**: complexity scoring escalates hard tasks to stronger models
