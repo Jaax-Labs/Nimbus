@@ -26,7 +26,7 @@ Nimbus exposes an OpenAI-compatible API at `http://localhost:7766/v1`. Any tool 
 
 ## What Doesn't Work (Yet)
 
-- **True streaming** — Nimbus currently fetches the full response then chunks it to the client. Real SSE passthrough is planned (see [FEATURE_BACKLOG.md](../FEATURE_BACKLOG.md))
+- **True streaming** — Nimbus currently fetches the full response then chunks it to the client. Real SSE passthrough is planned.
 - **Function calling / tool use** — Not currently supported through the proxy
 - **Image inputs** — Vision/multimodal messages are not forwarded
 - **Embeddings** — Only chat completions are proxied
@@ -41,4 +41,4 @@ All supported IDEs use the same three values:
 | API Key  | Your Nimbus key (starts with `sk-fr-`) |
 | Model    | `code` or `chat`               |
 
-The API key is generated during Nimbus setup (`bun run start` on first run) and stored in `~/.config/nimbus/config.json`.
+The API key is generated during Nimbus setup (`bun run start` on first run) and stored in `~/.free-router/config.json`.
