@@ -23,3 +23,16 @@ node_modules/
 # Logs
 *.log
 /tmp/
+
+# Dev artifacts / probe data
+probe-results.json
+scripts/probe-results.json
+scripts.zip
+hello.ts
+
+# Internal planning docs
+adaptive-max-tokens-plan.md
+CODEBASE_STATE.md
+DELTA_ANALYSIS.md
+E2E_TESTING_ARCHITECTURE.md
+FEATURE_BACKLOG.md
