@@ -21,22 +21,28 @@ bun test         # runs the test suite
 
 ## Adding a provider
 
-Providers live in `src/profiles.ts`. Each entry needs:
+Providers are registered in `src/profiles.ts` inside the `ALL_MODEL_PROFILES` object, which has three pools: `chat`, `code`, and `triage`. Add your provider's model(s) to whichever pool(s) it suits — most providers appear in all three.
+
+Each entry must match the `ModelProfile` interface:
 
 ```ts
+// Add to ALL_MODEL_PROFILES.chat, .code, and/or .triage
 {
-  id: 'your-provider',
-  name: 'Provider Name',
+  provider: 'your-provider',
   baseUrl: 'https://api.provider.com/v1',
-  apiKeyEnv: 'PROVIDER_API_KEY',
-  models: ['model-id'],
-  contextWindow: 131072,
-  taskTypes: ['code', 'chat'],
-  rpmLimit: 30,
+  envKey: 'FREE_YOURPROVIDER_API_KEY',
+  model: 'model-name',                    // single model string, not an array
+  maxContext: 131072,
+  maxOutputTokens: 4096,
+  supportsTools: true,
+  qualityTier: 2,          // 1 = best, 4 = worst
+  speedTier: 'fast',       // 'instant' | 'fast' | 'medium' | 'slow'
+  contextTier: 'xl',       // 'small' (<10k) | 'medium' (<32k) | 'large' (<100k) | 'xl' (100k+)
+  strengths: new Set(['code', 'chat']),
 }
 ```
 
-Add the provider to the setup wizard in `src/setup.ts` and the add wizard in `src/add.ts`.
+Then add the env key and signup flow to the setup wizard in `src/setup.ts` and `src/add.ts`.
 
 ## Submitting a PR
 
