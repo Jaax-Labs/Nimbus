@@ -4,28 +4,29 @@
 <div align="center">
   <img src="assets/mascot.png" alt="Nimbus the Mascot" width="400"/>
   <br/>
-  
+
   | ⚡ Turbo Mode | 💤 Sleepy Mode | 🛑 Quarantined |
   |:---:|:---:|:---:|
   | <img src="assets/turbo.png" width="150" alt="Speculative Routing"> | <img src="assets/sleepy.png" width="150" alt="Hit a 429 Rate Limit"> | <img src="assets/quarantined.png" width="150" alt="Key is 401/Dead"> |
   | **Speculating...** | **Rate Limited...** | **Dead Key...** |
 </div>
 
-Free API tiers from Groq, HuggingFace, NVIDIA NIM, and GitHub Models are incredible resources. But if you try to plug them directly into an IDE like Cursor or Continue.dev, you will constantly hit 429 rate limits, context window errors, and dead keys that shatter your workflow.
+Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are incredible resources. But if you try to plug them directly into an IDE like Cursor or Continue.dev, you will constantly hit 429 rate limits, context window errors, and dead keys that shatter your workflow.
 
 **Nimbus** fixes this. It is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your free API keys, and Nimbus (our puffy little mascot) handles the rest—exposing a single, unified, OpenAI-compatible endpoint that aggressively arbitrates between providers to guarantee you get the fastest possible response—for free, forever.
 
 No centralized proxy. No subscription fees. No global IP bans.
 
 ## 🧠 Under the Hood (Why it never goes down)
-This isn't just a list of API endpoints. FreeRouter is engineered for extreme fault tolerance:
+This isn't just a list of API endpoints. Nimbus is engineered for extreme fault tolerance:
 
-- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If Groq hangs, it fires a fallback to Cerebras or NIM while the first request is still pending. You always get the fastest successful TTFB (Time-To-First-Byte).
+- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If Groq hangs, it fires a fallback to Cerebras while the first request is still pending. You always get the fastest successful response.
 - **Micro-Mutex State Management**: When 20 concurrent requests hit a 429 Rate Limit at the exact same millisecond, Nimbus queues the cooldown states safely to disk (`~/.free-router/config.json`) without race conditions.
 - **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output so your code generation never fails.
 - **Pre-Flight Context Estimation**: A zero-dependency heuristic tokenizer calculates your prompt size before sending. It won't waste time sending a 100k token codebase to an 8k context model.
-- **IDE-Native Pseudo-Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol locally so strict clients like Cursor don't time out or crash during long generations.
-- **Model Aliasing**: Ask for `gpt-4o` or `claude-3.5-sonnet`. Nimbus silently intercepts the request and routes it to an equivalent heavy-weight open model (like DeepSeek V3 or Qwen3 235B).
+- **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so strict clients like Cursor don't time out or crash. Nimbus buffers the provider response and streams it back to your IDE — this is a deliberate design choice for stability across providers that don't natively support streaming on free tiers.
+- **Model Aliasing**: Ask for `gpt-4o` or `claude-3.5-sonnet`. Nimbus silently intercepts the request and routes it to an equivalent free model (like DeepSeek V3 or Qwen3).
+- **Session Affinity**: Nimbus tracks which provider is winning for your current coding session (via system prompt fingerprint) and routes subsequent turns to the same provider — preventing quality drops mid-conversation.
 
 ## 🔑 Why So Many API Keys?
 
@@ -33,7 +34,7 @@ Each free-tier provider has aggressive rate limits, tiny token-per-minute (TPM) 
 
 1. **Race providers against each other** — fires speculative requests in parallel and takes whichever responds first
 2. **Route around failures instantly** — if SambaNova is rate-limited, Groq or Mistral is already mid-flight
-3. **Match the right model to the task** — code tasks use quality-first models (DeepSeek V3.2, Codestral), chat tasks use speed-first models (Scout, Cerebras Llama)
+3. **Match the right model to the task** — code tasks use quality-first models (DeepSeek V3.2, Codestral), chat tasks use speed-first models (Scout, Cerebras GPT-OSS-120B)
 
 More keys = more runway. You can skip any provider during setup — Nimbus will route around it — but the more you add, the harder it is for rate limits to take you down.
 
@@ -44,18 +45,18 @@ Nimbus is designed for zero-friction setup. Choose your preferred way to run it:
 **Option 1: The One-Liner (Requires Bun)**
 If you already have Bun installed, you don't even need to clone the repo. Just run:
 ```bash
-bunx github:yourusername/freerouter
+bunx github:Jaax-Labs/nimbus-router
 ```
 
 **Option 2: Standalone Binary (No dependencies required)**
 Don't have Node, Python, or Bun? No problem.
-1. Go to the [Releases page](https://github.com/yourusername/freerouter/releases) and download the executable for your OS (`freerouter-mac`, `freerouter-linux`, or `freerouter.exe`).
-2. Open your terminal and run it: `./freerouter-mac`
+1. Go to the [Releases page](https://github.com/Jaax-Labs/nimbus-router/releases) and download the executable for your OS (`nimbus-mac`, `nimbus-linux`, or `nimbus.exe`).
+2. Open your terminal and run it: `./nimbus-mac`
 
 **Option 3: Clone & Run (For the hackers)**
 ```bash
-git clone https://github.com/yourusername/freerouter.git
-cd freerouter
+git clone https://github.com/Jaax-Labs/nimbus-router.git
+cd nimbus-router
 bun install
 bun start
 ```
@@ -80,7 +81,7 @@ You don't want to keep a terminal window open just to route your AI requests. On
 Use `nohup` to run the binary detached from your terminal. It will stay running even if you close the window.
 
 ```bash
-nohup ./freerouter-mac > router.log 2>&1 &
+nohup ./nimbus-mac > router.log 2>&1 &
 ```
 
 *(To stop it later, run: `pkill -f nimbus`)*
@@ -89,10 +90,10 @@ nohup ./freerouter-mac > router.log 2>&1 &
 Open PowerShell and use `Start-Process` to run it silently in the background without a console window.
 
 ```powershell
-Start-Process -FilePath ".\freerouter.exe" -WindowStyle Hidden
+Start-Process -FilePath ".\nimbus.exe" -WindowStyle Hidden
 ```
 
-*(To stop it later, open Task Manager and end the `freerouter.exe` process)*
+*(To stop it later, open Task Manager and end the `nimbus.exe` process)*
 
 ## 🔌 Connecting to Your IDE
 Once Nimbus is running on your machine, configuring your favorite AI dev tool is trivial.
@@ -101,7 +102,7 @@ Once Nimbus is running on your machine, configuring your favorite AI dev tool is
 
 - **Base URL**: `http://localhost:7766/v1`
 - **API Key**: Use the custom router key generated by the wizard (e.g., `sk-fr-...`)
-- **Model**: You can specify `code`, `triage`, or `analyze`. (Alternatively, leave it as `gpt-4o` or `claude`—Nimbus will alias it automatically).
+- **Model**: You can specify `code`, `triage`, or `chat`. (Alternatively, leave it as `gpt-4o` or `claude`—Nimbus will alias it automatically).
 
 ## 🧪 Running the Stress Test
 Want to see it dodge rate limits in real-time? Run the included stress test to fire 20 heavy concurrent requests at the proxy:
