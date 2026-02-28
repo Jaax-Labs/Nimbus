@@ -133,15 +133,27 @@ Once Nimbus is running, point your IDE at it:
 
 ---
 
+## ➕ Adding More Providers
+
+Skipped a provider during setup? Run:
+
+```bash
+bun add
+```
+
+This runs the wizard for only the providers you haven't configured yet. Existing keys are untouched.
+
+---
+
 ## 🔄 Resetting Your Config
 
-Need to swap out API keys, add a new provider, or start fresh? Run:
+Need to swap all keys or start completely fresh? Run:
 
 ```bash
 bun reset
 ```
 
-This wipes your saved config and re-runs the setup wizard.
+This wipes your saved config and re-runs the full setup wizard.
 
 ---
 

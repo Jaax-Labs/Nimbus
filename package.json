@@ -7,6 +7,7 @@
   "bin": "./src/server.ts",
   "scripts": {
     "start": "bun src/server.ts",
+    "add": "bun src/add.ts",
     "reset": "bun src/reset.ts",
     "keygen": "bun scripts/keygen.ts",
     "build": "bun scripts/build.ts",

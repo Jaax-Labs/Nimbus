@@ -89,7 +89,7 @@ const PROVIDERS: ProviderDef[] = [
     pitch: 'Kimi K2 + DeepSeek V3.2 — 262K context, 60 RPM free tier, no credit card.',
     unlockMsg: 'Kimi K2 with 262K context. Built for agentic coding. Now routing for you.',
     valuePerMonth: 150,
-    tip: 'Create a free account, then click "Create API Key". The key starts with "fw_".',
+    tip: 'In the left sidebar, go to Settings → API Keys, then click "Create API Key". The key starts with "fw_".',
     faq: [
       { keywords: ['free', 'cost', 'credit card', 'payment'], answer: 'Fireworks AI has a generous free tier with no credit card required. You get 60 requests/minute shared across all free-tier models including Kimi K2 and DeepSeek V3.2.' },
       { keywords: ['fw_', 'prefix', 'format', 'starts with'], answer: 'Fireworks keys start with "fw_" — make sure you\'re copying the entire string including that prefix.' },
@@ -117,7 +117,7 @@ const PROVIDERS: ProviderDef[] = [
     pitch: 'Codestral (256K context) + devstral agentic model — specialist code models.',
     unlockMsg: 'Codestral is online. 256K context, purpose-built for code. European AI in your stack.',
     valuePerMonth: 75,
-    tip: 'Log in or create a free account, then click "Create new key". No credit card required.',
+    tip: 'Click Choose Plan → Free. Sign up for the newsletter and verify your phone number — this unlocks their full free compute tier. Then click "Create new key".',
     faq: [
       { keywords: ['credit card', 'billing', 'payment', 'paid'], answer: 'Mistral\'s free tier (La Plateforme) requires no credit card. If you see payment options, look for the free plan or go back to the sign-up page and choose the free tier.' },
       { keywords: ['rate limit', '2 rpm', 'slow', 'limited'], answer: 'Mistral\'s free tier is limited to 2 requests/minute across all their models. Nimbus uses Mistral sparingly — it\'s a specialist fallback for Codestral\'s 256K context and devstral\'s agentic capabilities.' },
@@ -131,7 +131,7 @@ const PROVIDERS: ProviderDef[] = [
     pitch: 'GPT-4.1 direct from Microsoft — your most reliable fallback.',
     unlockMsg: 'GPT-4.1 is your backstop. Microsoft\'s most capable model, now in your rotation.',
     valuePerMonth: 50,
-    tip: 'Create a "Personal Access Token (classic)" — no scopes needed. GitHub Models doesn\'t require any permissions.',
+    tip: 'Click "Generate new token (classic)" — NOT the fine-grained option. Leave every scope checkbox unchecked. No permissions needed.',
     faq: [
       { keywords: ['scopes', 'permissions', 'which', 'check', 'boxes'], answer: 'For GitHub Models, you don\'t need any scopes. Click "Generate new token (classic)", set an expiration, leave all checkboxes unchecked, and click "Generate token" at the bottom. Copy the token immediately.' },
       { keywords: ['fine-grained', 'classic', 'which type', 'type of token'], answer: 'Use "Personal Access Token (classic)" — not the newer Fine-Grained type. The classic format works reliably with the GitHub Models inference API.' },
@@ -180,7 +180,7 @@ function getHelpAnswer(provider: ProviderDef, question: string): string {
     if (score > best.score) best = { score, answer: entry.answer };
   }
   if (best.score > 0) return best.answer;
-  return `I don't have a specific answer for that. Best bet: ${provider.url} — or skip for now and add it later with \`bun reset\`.`;
+  return `I don't have a specific answer for that. Best bet: ${provider.url} — or skip for now and add it later with \`bun add\`.`;
 }
 
 // ─── Progress Tally ───────────────────────────────────────────────────────────
@@ -196,7 +196,7 @@ function renderTally(totalValue: number, count: number, total: number): string {
 
 // ─── Wizard ───────────────────────────────────────────────────────────────────
 
-export async function runSetupWizard(config: RouterConfig) {
+export async function runSetupWizard(config: RouterConfig, opts: { skipConfigured?: boolean } = {}) {
   if (process.env.NODE_ENV === 'test') return;
 
   // Always ensure an auth key exists, even if setup was already completed.
@@ -205,7 +205,9 @@ export async function runSetupWizard(config: RouterConfig) {
     await updateConfigSafe((cfg) => { cfg.keys['ROUTER_AUTH_KEY'] = localKey; });
   }
 
-  if (Object.keys(config.keys).length > 1) return; // >1 means provider keys already exist
+  // On normal startup, skip the wizard entirely if provider keys already exist.
+  // In add mode (skipConfigured), always continue — we'll skip individual providers below.
+  if (!opts.skipConfigured && Object.keys(config.keys).length > 1) return;
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const startCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
@@ -216,10 +218,15 @@ export async function runSetupWizard(config: RouterConfig) {
   console.log(`${cyan}   (   (   ) ) ${R}  ${bold}${white}NIMBUS${R}`);
   console.log(`${cyan}  (__________ ) ${R}  ${dim}The little cloud that routes your AI.${R}\n`);
 
-  console.log(`${bold}${white}Most developers pay $20/month for Cursor Pro and still hit rate limits.${R}`);
-  console.log(`The big AI labs are quietly handing out free compute. We're about to collect it all.\n`);
-  console.log(`${cyan}Nine providers. One endpoint. Zero monthly bills.${R}`);
-  console.log(`${dim}Every provider you add is more runway when one hits its limit.${R}\n`);
+  if (opts.skipConfigured) {
+    console.log(`${bold}${white}Adding missing providers to Nimbus.${R}`);
+    console.log(`${dim}Already-configured providers will be skipped automatically.${R}\n`);
+  } else {
+    console.log(`${bold}${white}Most developers pay $20/month for Cursor Pro and still hit rate limits.${R}`);
+    console.log(`The big AI labs are quietly handing out free compute. Ready to get yours?\n`);
+    console.log(`${cyan}Nine providers. One endpoint. Zero monthly bills.${R}`);
+    console.log(`${dim}Every provider you add is more runway when one hits its limit.${R}\n`);
+  }
   console.log(`${dim}${'─'.repeat(60)}${R}\n`);
 
   // Read the auth key we generated above
@@ -233,10 +240,16 @@ export async function runSetupWizard(config: RouterConfig) {
   for (let i = 0; i < PROVIDERS.length; i++) {
     const p = PROVIDERS[i];
 
+    // In add mode, auto-skip providers that already have a key
+    if (opts.skipConfigured && config.keys[p.env]) {
+      console.log(`  ${green}✓${R} ${bold}${p.name}${R} ${dim}already configured. Skipping.${R}`);
+      continue;
+    }
+
     console.log(`${bold}[${i + 1}/${total}] ${p.name}${R}`);
     console.log(`  ${dim}${p.pitch}${R}`);
 
-    const answer = await rl.question(`  Setup ${p.name}? [Y/n]: `);
+    const answer = await rl.question(`  Setup ${p.name}? [y/n]: `);
     if (answer.toLowerCase() === 'n') {
       console.log(`  ${dim}⏭  Skipped.${R}\n`);
       continue;
@@ -252,17 +265,11 @@ export async function runSetupWizard(config: RouterConfig) {
       console.log(`  ${yellow}   It pre-fills the correct permissions automatically.${R}\n`);
     }
 
-    await rl.question(`  ${dim}(Press Enter once the page is open)${R} `);
-
-    // Help escape hatch
-    const helpQ = await rl.question(`\n  ${cyan}❓ Confused or stuck? Ask me (or press Enter to skip):${R} `);
-    if (helpQ.trim()) {
-      console.log(`\n  ${cyan}Nimbus:${R} ${getHelpAnswer(p, helpQ.trim())}\n`);
-      await rl.question(`  ${dim}(Press Enter to continue)${R} `);
-    }
-
-    // Paste the key
-    const key = await rl.question(`\n  Paste your ${bold}${p.name} API Key${R}: `);
+    // Key input — prominent, no intermediate prompts
+    console.log(`\n  ${cyan}${'─'.repeat(48)}${R}`);
+    console.log(`  ${bold}${white}  ↓  PASTE YOUR ${p.name.toUpperCase()} API KEY BELOW  ↓${R}`);
+    console.log(`  ${cyan}${'─'.repeat(48)}${R}\n`);
+    const key = await rl.question(`  ${bold}❯ ${R}`);
     if (!key.trim()) {
       console.log(`  ${yellow}⚠️  No key entered. Skipping ${p.name}.${R}\n`);
       continue;
@@ -278,7 +285,16 @@ export async function runSetupWizard(config: RouterConfig) {
       }
     }
 
-    // Unlock celebration + running tally
+    // Unlock celebration — brief animation so it feels earned
+    process.stdout.write(`\n  ${dim}Verifying key`);
+    const spinnerFrames = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+    for (let s = 0; s < 18; s++) {
+      process.stdout.write(`\r  ${cyan}${spinnerFrames[s % spinnerFrames.length]} Verifying key...${R} `);
+      await new Promise(r => setTimeout(r, 80));
+    }
+    process.stdout.write(`\r  ${green}✓ Key accepted.${R}                 \n`);
+    await new Promise(r => setTimeout(r, 200));
+
     providersAdded++;
     totalValue += p.valuePerMonth;
     console.log(`\n  ${green}✅ ${p.name} unlocked.${R}`);
@@ -320,7 +336,7 @@ export async function runSetupWizard(config: RouterConfig) {
   console.log(`  2. Connect your IDE:     ${cyan}https://github.com/Jaax-Labs/nimbus-router/tree/main/docs${R}`);
   console.log(`  3. Background it later:  ${dim}Ctrl+C, then: nohup bun start > nimbus.log 2>&1 &${R}\n`);
 
-  console.log(`${dim}To add more providers: bun reset${R}`);
+  console.log(`${dim}To add more providers: bun add${R}`);
   console.log(`${dim}${'─'.repeat(60)}${R}`);
   console.log(`${dim}Starting server...${R}\n`);
 }
