@@ -21,6 +21,10 @@ Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are in
 
 No centralized proxy. No subscription fees. No global IP bans.
 
+<div align="center">
+  <img src="demo.gif" alt="Nimbus routing demo" width="700"/>
+</div>
+
 ---
 
 ## 📦 Step 0: Install Bun (30 seconds)
