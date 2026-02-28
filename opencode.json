@@ -6,7 +6,7 @@
       "name": "Nimbus Free Router",
       "options": {
         "baseURL": "http://localhost:7766/v1",
-        "apiKey": "sk-fr-YOUR-NIMBUS-KEY"
+        "apiKey": "sk-fr-12fc6b3238df6175b72b9fe773225ee3"
       },
       "models": {
         "code": {

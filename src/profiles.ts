@@ -41,6 +41,10 @@ export interface ModelProfile {
   // Task strengths — used for strength-alignment scoring bonus
   strengths: Set<'code' | 'chat' | 'long_context' | 'tool_use' | 'instruction_following'>;
 
+  // Reasoning model flag — set for models that think before answering (R1, Gemini 2.5 Pro).
+  // Used by complexity escalation to route hard problems to reasoning-capable models.
+  isReasoningModel?: boolean;
+
   // Probe metadata (populated by applyProbeResults)
   probeTestedAt?: string;
   burstLimit?: number | null;
@@ -269,6 +273,7 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       maxContext: 1048576, maxOutputTokens: 8192,
       supportsTools: true,
       qualityTier: 1, speedTier: 'slow', contextTier: 'xl',
+      isReasoningModel: true,
       strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
   ],
@@ -332,6 +337,7 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       maxContext: 131072, maxOutputTokens: 4096,
       supportsTools: false,
       qualityTier: 1, speedTier: 'slow', contextTier: 'xl',
+      isReasoningModel: true,
       strengths: new Set(['code', 'instruction_following']),
     },
     {

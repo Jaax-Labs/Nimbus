@@ -288,6 +288,38 @@ interface RequestContext {
   toolTokens: number;  // token cost of the tool schemas themselves
   task: TaskType;
   conversationTurns: number;
+  complexity: 'simple' | 'complex';
+}
+
+/**
+ * Detect whether a prompt is "complex" — i.e., it benefits from a reasoning
+ * model rather than the fastest one available.
+ *
+ * Signals: error messages, debug intent, architecture questions, long prompts,
+ * or deep multi-turn conversations.
+ */
+function detectComplexity(messages: Array<{ role: string; content: string }>): 'simple' | 'complex' {
+  const text = messages.map(m => m.content).join(' ').toLowerCase();
+  const tokens = estimateTokenCount(messages);
+  const userTurns = messages.filter(m => m.role === 'user').length;
+
+  const debugSignals = [
+    'error:', 'exception', 'traceback', 'undefined is not', 'cannot read',
+    'not working', 'broken', 'fails', 'failing', 'why does', 'why is', 'why isn\'t',
+    'debug', 'fix this', 'fix the', 'stack trace', 'segfault', 'null pointer',
+  ];
+  const designSignals = [
+    'architect', 'architecture', 'design this', 'how should i', 'best way to',
+    'best approach', 'trade-off', 'tradeoff', 'should i use', 'compare', 'vs ',
+    'what is the difference', 'explain why', 'explain how',
+  ];
+
+  const hasDebug = debugSignals.some(s => text.includes(s));
+  const hasDesign = designSignals.some(s => text.includes(s));
+  const isLong = tokens > 2000;        // substantial context = complex
+  const isDeep = userTurns > 4;        // 5+ turns = deep problem-solving session
+
+  return (hasDebug || hasDesign || isLong || isDeep) ? 'complex' : 'simple';
 }
 
 /**
@@ -338,21 +370,27 @@ export function scoreCandidate(
   score += speedPts[profile.speedTier] ?? 0;
 
   // ── 3. Budget Health (15 pts max) ───────────────────────────────────────────
-  // Percentage of daily limits remaining — not absolute counts.
-  // This prevents high-RPD providers from dominating low-RPD ones purely by size.
-  // Unknown limits → assume 100% healthy (15 pts) so new providers aren't penalised.
-  {
+  // Tier-1 models: hold full score until genuinely exhausted, then hard-block.
+  // This keeps the best models at full score all day — no gradual degradation.
+  // Tier-2+ models: percentage-based health so they naturally yield as they deplete.
+  if (profile.qualityTier === 1) {
+    if (budget) {
+      const exhausted =
+        (budget.rpdLimit && budget.rpdRemaining !== null && budget.rpdRemaining <= 0) ||
+        (budget.tpdLimit && budget.tpdRemaining !== null && budget.tpdRemaining <= 0) ||
+        (budget.tpmMonthLimit && budget.tpmMonthRemaining !== null && budget.tpmMonthRemaining <= 0);
+      if (exhausted) return -Infinity;
+    }
+    score += 15; // full points while any budget remains
+  } else {
     let healthRatio = 1.0;
     if (budget) {
-      if (budget.rpdLimit && budget.rpdRemaining !== null) {
+      if (budget.rpdLimit && budget.rpdRemaining !== null)
         healthRatio = Math.min(healthRatio, budget.rpdRemaining / budget.rpdLimit);
-      }
-      if (budget.tpdLimit && budget.tpdRemaining !== null) {
+      if (budget.tpdLimit && budget.tpdRemaining !== null)
         healthRatio = Math.min(healthRatio, budget.tpdRemaining / budget.tpdLimit);
-      }
-      if (budget.tpmMonthLimit && budget.tpmMonthRemaining !== null) {
+      if (budget.tpmMonthLimit && budget.tpmMonthRemaining !== null)
         healthRatio = Math.min(healthRatio, budget.tpmMonthRemaining / budget.tpmMonthLimit);
-      }
     }
     score += healthRatio * 15;
   }
@@ -369,6 +407,15 @@ export function scoreCandidate(
 
   // ── 6. Tool proficiency bonus (10 pts max) ───────────────────────────────────
   if (ctx.hasTools && profile.strengths.has('tool_use')) score += 10;
+
+  // ── 7. Complexity escalation (±25 pts) ──────────────────────────────────────
+  // Complex prompts (debug, architecture, long context) benefit from reasoning
+  // models. Boost them into contention; penalise instant-speed models that
+  // can't think — speed doesn't help when the problem is hard.
+  if (ctx.complexity === 'complex') {
+    if (profile.isReasoningModel) score += 25;
+    if (profile.speedTier === 'instant') score -= 15;
+  }
 
   return score;
 }
@@ -644,6 +691,8 @@ export async function freeRoute(
   const toolCount = options.tools?.length ?? 0;
   const toolTokens = options.tools ? Math.ceil(JSON.stringify(options.tools).length / 3.5) : 0;
 
+  const complexity = detectComplexity(messages);
+
   const reqCtx: RequestContext = {
     promptTokens,
     maxTokens,
@@ -652,6 +701,7 @@ export async function freeRoute(
     toolTokens,
     task,
     conversationTurns: messages.filter(m => m.role === 'user').length,
+    complexity,
   };
 
   const config = readConfig();
@@ -746,7 +796,8 @@ export async function freeRoute(
   const scoreNote = scored.length > 0
     ? ` | Scores: ${scored.slice(0, 3).map(c => `${c.profile.model}:${Math.round(c.score)}`).join(', ')}${scored.length > 3 ? '…' : ''}`
     : '';
-  console.log(`[Router] Task: ${task}, Prompt: ${promptTokens}t, Required: ${requiredTokens}t${hasTools ? `, Tools: ${toolCount}` : ''}, Candidates: ${validCandidates.length}${affinityNote}${scoreNote}`);
+  const complexityNote = complexity === 'complex' ? ' [🧠 complex]' : '';
+  console.log(`[Router] Task: ${task}${complexityNote}, Prompt: ${promptTokens}t, Required: ${requiredTokens}t${hasTools ? `, Tools: ${toolCount}` : ''}, Candidates: ${validCandidates.length}${affinityNote}${scoreNote}`);
 
   if (validCandidates.length === 0) {
     const allCandidates = _activeRoutes[task].filter(target => {
@@ -806,7 +857,12 @@ export async function freeRoute(
       const gap = topScore - (scored[index]?.score ?? topScore);
       const baseStagger = task === 'code' ? 600 : 250;
       const gapStagger = Math.floor(gap * (task === 'code' ? 60 : 25));
-      const staggerMs = Math.min(baseStagger + gapStagger, maxStaggerMs);
+      let staggerMs = Math.min(baseStagger + gapStagger, maxStaggerMs);
+      // On complex prompts, reasoning models fire alongside the leader —
+      // don't let the stagger gap bury them before they get a chance.
+      if (reqCtx.complexity === 'complex' && target.isReasoningModel) {
+        staggerMs = Math.min(staggerMs, 400);
+      }
       await new Promise(resolve => setTimeout(resolve, staggerMs));
     }
 
