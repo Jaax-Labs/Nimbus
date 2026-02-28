@@ -1,6 +1,10 @@
 # Nimbus ☁️
 **The puffy little router that saves you money.**
 
+[![CI](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
+
 <div align="center">
   <img src="assets/mascot.png" alt="Nimbus the Mascot" width="400"/>
   <br/>
