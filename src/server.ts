@@ -341,8 +341,11 @@ const server = Bun.serve({
   },
 });
 
+const startupConfig = readConfig();
+const hasConfigKey = !!startupConfig.keys['ROUTER_AUTH_KEY'];
+const totalKeys = validKeys.size + (hasConfigKey ? 1 : 0);
 console.log(`[nimbus] Listening on http://localhost:${PORT}`);
-console.log(`[nimbus] Auth: ${validKeys.size > 0 ? `${validKeys.size} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
+console.log(`[nimbus] Auth: ${totalKeys > 0 ? `${totalKeys} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
 console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo Code)');
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');
 console.log('[nimbus] POST /reset                 wipe config + re-run setup wizard');

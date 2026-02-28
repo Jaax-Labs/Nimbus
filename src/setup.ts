@@ -5,7 +5,7 @@
  * without triggering Bun.serve or other top-level effects.
  */
 
-import { updateConfigSafe, type RouterConfig } from './config.js';
+import { updateConfigSafe, readConfig, type RouterConfig } from './config.js';
 import * as readline from 'readline/promises';
 import * as crypto from 'crypto';
 import { exec } from 'child_process';
@@ -198,7 +198,14 @@ function renderTally(totalValue: number, count: number, total: number): string {
 
 export async function runSetupWizard(config: RouterConfig) {
   if (process.env.NODE_ENV === 'test') return;
-  if (Object.keys(config.keys).length > 0) return;
+
+  // Always ensure an auth key exists, even if setup was already completed.
+  if (!config.keys['ROUTER_AUTH_KEY']) {
+    const localKey = `sk-fr-${crypto.randomBytes(16).toString('hex')}`;
+    await updateConfigSafe((cfg) => { cfg.keys['ROUTER_AUTH_KEY'] = localKey; });
+  }
+
+  if (Object.keys(config.keys).length > 1) return; // >1 means provider keys already exist
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const startCmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
@@ -215,9 +222,8 @@ export async function runSetupWizard(config: RouterConfig) {
   console.log(`${dim}Every provider you add is more runway when one hits its limit.${R}\n`);
   console.log(`${dim}${'─'.repeat(60)}${R}\n`);
 
-  // ── Auto-generate router auth key ─────────────────────────────────────────
-  const localKey = `sk-fr-${crypto.randomBytes(16).toString('hex')}`;
-  await updateConfigSafe((cfg) => { cfg.keys['ROUTER_AUTH_KEY'] = localKey; });
+  // Read the auth key we generated above
+  const localKey = readConfig().keys['ROUTER_AUTH_KEY']!;
 
   // ── Provider loop ─────────────────────────────────────────────────────────
   let totalValue = 0;
