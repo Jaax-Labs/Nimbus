@@ -108,16 +108,10 @@ const BASE_BOOTSTRAP: Record<string, Partial<ProviderBudget>> = {
   FREE_MISTRAL_API_KEY:   { rpmLimit: 2, tpmLimit: 500000, tpmMonthLimit: 1000000000, rpmRemaining: 2, tpmRemaining: 500000, tpmMonthRemaining: 1000000000 },
   FREE_SAMBANOVA_API_KEY: { rpdLimit: 20, tpdLimit: 200000, rpdRemaining: 20, tpdRemaining: 200000 },
   FREE_GITHUB_API_KEY:    { rpdLimit: 1000, tpdLimit: 1000000, rpdRemaining: 1000, tpdRemaining: 1000000 },
-  // NIM: finite one-time credit allotment — tracked via RPM only (no RPD header)
-  FREE_NIM_API_KEY:       { rpmLimit: 40, rpmRemaining: 40 },
   // Gemini: 15 RPM, 1K RPD, 250K TPM free tier
   FREE_GEMINI_API_KEY:    { rpmLimit: 15, rpdLimit: 1000, tpmLimit: 250000, rpmRemaining: 15, rpdRemaining: 1000, tpmRemaining: 250000 },
-  // Together AI: conservative estimates until probed
-  FREE_TOGETHER_API_KEY:  { rpmLimit: 60, rpdLimit: 1000, tpmLimit: 100000, rpmRemaining: 60, rpdRemaining: 1000, tpmRemaining: 100000 },
   // Fireworks: 60 RPM, 12K output TPM, 60K prompt TPM (probed 2026-02-22)
   FREE_FIREWORKS_API_KEY: { rpmLimit: 60, tpmLimit: 12000, rpmRemaining: 60, tpmRemaining: 12000 },
-  // Hyperbolic: no funds, key valid but unusable
-  FREE_HYPERBOLIC_API_KEY: { rpmLimit: 20, tpmLimit: 100000, rpmRemaining: 0, tpmRemaining: 0 },
   // AI21: no rate limit headers returned — conservative estimate
   FREE_AI21_API_KEY: { rpmLimit: 30, tpmLimit: 100000, rpmRemaining: 30, tpmRemaining: 100000 },
   // Cohere: 1000 monthly limit, ~33/day, 20 trial calls (very conservative)
@@ -232,15 +226,6 @@ function parseRateLimitHeaders(provider: string, envKey: string, headers: Header
       budget.tpdLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpdLimit;
       budget.rpdRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpdRemaining;
       budget.tpdRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpdRemaining;
-      break;
-    }
-    case 'nim': {
-      budget.rpmLimit = h(headers, 'x-ratelimit-limit-requests') ?? budget.rpmLimit;
-      budget.rpmRemaining = h(headers, 'x-ratelimit-remaining-requests') ?? budget.rpmRemaining;
-      budget.tpmLimit = h(headers, 'x-ratelimit-limit-tokens') ?? budget.tpmLimit;
-      budget.tpmRemaining = h(headers, 'x-ratelimit-remaining-tokens') ?? budget.tpmRemaining;
-      const retryAfterNim = headers.get('retry-after');
-      if (retryAfterNim) budget.retryAfterMs = parseRetryAfter(retryAfterNim);
       break;
     }
     case 'gemini': {
@@ -366,7 +351,13 @@ export function scoreCandidate(
   score += qualityPts[profile.qualityTier] ?? 2;
 
   // ── 2. Speed (15 pts max) ───────────────────────────────────────────────────
-  const speedPts: Record<string, number> = { instant: 15, fast: 10, medium: 4, slow: 0 };
+  // Chat = Think: depth matters more than latency — slow reasoning models
+  // shouldn't be penalised for taking time to think.
+  // Code = Do: speed matters — fast iteration and tool execution need low latency.
+  // Triage: unchanged (fast cheap models preferred).
+  const speedPts: Record<string, number> = ctx.task === 'chat'
+    ? { instant: 5, fast: 3, medium: 2, slow: 0 }
+    : { instant: 15, fast: 10, medium: 4, slow: 0 };
   score += speedPts[profile.speedTier] ?? 0;
 
   // ── 3. Budget Health (15 pts max) ───────────────────────────────────────────
@@ -415,6 +406,18 @@ export function scoreCandidate(
   if (ctx.complexity === 'complex') {
     if (profile.isReasoningModel) score += 25;
     if (profile.speedTier === 'instant') score -= 15;
+  }
+
+  // ── 8. Task philosophy: Chat = Think, Code = Do (±25 pts) ─────────────────
+  // Chat is for THINKING — reasoning models get an unconditional boost so they
+  // win even for "simple" prompts. Every chat deserves the deepest thinker.
+  // Code is for DOING — code-specialised models and tool proficiency get extra
+  // weight because execution quality and tool reliability matter most.
+  if (ctx.task === 'chat') {
+    if (profile.isReasoningModel) score += 25;
+  } else if (ctx.task === 'code') {
+    if (profile.strengths.has('code')) score += 10;
+    if (ctx.hasTools && profile.strengths.has('tool_use')) score += 5;
   }
 
   return score;
@@ -593,8 +596,10 @@ async function callProvider(
       const errorCount = (providerErrorCounts.get(errorModelKey) ?? 0) + 1;
       providerErrorCounts.set(errorModelKey, errorCount);
       const cooldownMs = ERROR_COOLDOWN_LADDER[Math.min(errorCount - 1, ERROR_COOLDOWN_LADDER.length - 1)];
+      // Cooldown this specific model, not the entire provider — one bad model
+      // shouldn't block siblings on the same API key (e.g., Groq has 7 models).
       updateConfigSafe((config) => {
-        config.cooldowns[target.envKey] = Date.now() + cooldownMs;
+        config.cooldowns[errorModelKey] = Date.now() + cooldownMs;
       });
       console.log(`[🔥 Broken] 400 from ${target.provider}/${target.model} (strike ${errorCount}, cooldown ${cooldownMs / 60000}m) - ${errBody.slice(0, 100)}`);
       throw new Error(`400 bad request: ${target.provider}/${target.model}: ${errBody.slice(0, 200)}`);
@@ -710,8 +715,10 @@ export async function freeRoute(
   // Step 1: Hard filter
   const hardFiltered = _activeRoutes[task].filter(target => {
     if (config.deadKeys.includes(target.envKey)) return false;
-    const cooldownExpiry = config.cooldowns[target.envKey] || 0;
-    if (now < cooldownExpiry) return false;
+    // Check both provider-level cooldowns (429s) and model-specific cooldowns (400s)
+    const providerCooldown = config.cooldowns[target.envKey] || 0;
+    const modelCooldown = config.cooldowns[`${target.envKey}/${target.model}`] || 0;
+    if (now < Math.max(providerCooldown, modelCooldown)) return false;
     if (requiredTokens > target.maxContext) return false;
     // Ensure the model can emit the requested output length
     if (maxTokens > target.maxOutputTokens) return false;
@@ -797,7 +804,7 @@ export async function freeRoute(
     ? ` | Scores: ${scored.slice(0, 3).map(c => `${c.profile.model}:${Math.round(c.score)}`).join(', ')}${scored.length > 3 ? '…' : ''}`
     : '';
   const complexityNote = complexity === 'complex' ? ' [🧠 complex]' : '';
-  console.log(`[Router] Task: ${task}${complexityNote}, Prompt: ${promptTokens}t, Required: ${requiredTokens}t${hasTools ? `, Tools: ${toolCount}` : ''}, Candidates: ${validCandidates.length}${affinityNote}${scoreNote}`);
+  console.log(`[Router] Scoring ${validCandidates.length} candidates for ${task}${complexityNote}...`);
 
   if (validCandidates.length === 0) {
     const allCandidates = _activeRoutes[task].filter(target => {
@@ -844,6 +851,14 @@ export async function freeRoute(
 
   const errors: string[] = [];
   const raceController = new AbortController();
+  const raceStart = Date.now();
+
+  const providerNames = validCandidates.map(t => t.provider);
+  const uniqueProviders = [...new Set(providerNames)];
+  const displayProviders = uniqueProviders.length > 3
+    ? `${uniqueProviders.slice(0, 3).join(', ')} and ${uniqueProviders.length - 3} more`
+    : uniqueProviders.join(', ');
+  console.log(`[⚡ Racing] ${displayProviders} (${validCandidates.length} models)`);
 
   // Stagger delay: proportional to score gap between this candidate and the leader.
   // Large gap → long stagger (leader is confident, don't waste quota firing backups early).
@@ -871,16 +886,15 @@ export async function freeRoute(
     }
 
     const currentConfig = readConfig();
-    const cooldownExpiry = currentConfig.cooldowns[target.envKey] || 0;
-    if (Date.now() < cooldownExpiry || currentConfig.deadKeys.includes(target.envKey)) {
+    const provCooldown = currentConfig.cooldowns[target.envKey] || 0;
+    const mdlCooldown = currentConfig.cooldowns[`${target.envKey}/${target.model}`] || 0;
+    if (Date.now() < Math.max(provCooldown, mdlCooldown) || currentConfig.deadKeys.includes(target.envKey)) {
       console.log(`[💤 Sleepy] ${target.provider}/${target.model} skipped (cooldown or dead)`);
       throw new Error(`[${target.provider}/${target.model}] Cooled down or dead during stagger`);
     }
 
     try {
-      console.log(`[⚡ Turbo] Firing speculative request to ${target.provider}/${target.model}...`);
       const res = await callProvider(target, messages, maxTokens, timeoutMs, apiKeys, options.tools, options.tool_choice, raceController.signal);
-      console.log(`[☁️  Nimbus] Success: ${target.provider}/${target.model}`);
       return { res, winner: target };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -928,7 +942,8 @@ export async function freeRoute(
     }
 
     const affinityType = sessionEnvKey ? 'session' : affinityEnvKey ? 'global' : null;
-    console.log(`[🟢 SUCCESS] Routed via ${winner.provider}/${winner.model}${affinityType ? ` (${affinityType} affinity)` : ''}`);
+    const latencyMs = Date.now() - raceStart;
+    console.log(`[🟢 SUCCESS] ${winner.provider}/${winner.model} in ${latencyMs}ms (free tier)`);
     result.winnerModel = `${winner.provider}/${winner.model}`;
     return result;
   } catch (aggregateErr) {

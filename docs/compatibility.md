@@ -27,7 +27,7 @@ Nimbus exposes an OpenAI-compatible API at `http://localhost:7766/v1`. Any tool 
 ## Roadmap
 
 - **Native SSE passthrough** — Nimbus uses a fetch-then-stream approach that is compatible with all IDEs. True end-to-end streaming passthrough is planned.
-- **Function calling / tool use** — Not currently proxied; planned for a future release
+- **Function calling / tool use** — Fully proxied (tools and tool_choice forwarded to providers)
 - **Image inputs** — Vision/multimodal messages are not forwarded
 - **Embeddings** — Only chat completions are proxied
 

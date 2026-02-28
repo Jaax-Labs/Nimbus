@@ -22,9 +22,9 @@
  *   GET  /                     same as /health
  *
  * Model → task mapping (for /v1/chat/completions):
- *   anything containing "triage"  → triage  (fast, ~150ms)
- *   anything containing "extract" → extract (structured output, ~500ms)
- *   anything else                 → analyze (best quality, ~1.5s)
+ *   model name contains "triage" / cheap model tokens → triage  (fast, ~150ms)
+ *   code signals in content (code blocks, file ext)   → code    (best code quality, ~1.5s)
+ *   everything else                                   → chat    (reasoning-first, ~1s)
  */
 
 // Bun automatically loads .env at startup — no dotenv package needed.
@@ -112,8 +112,7 @@ function detectTask(messages: Array<{ role: string; content: string }>, modelHin
   if (
     m.includes('gpt-4') || m.includes('claude-3.5') || m.includes('o1') ||
     m.includes('deepseek') || m.includes('codestral') || m.includes('kimi') ||
-    m.includes('qwen3-235') || m.includes('gemini-2.5') || m.includes('gemini-2.0') ||
-    m.includes('scout')
+    m.includes('qwen3-235') || m.includes('gemini-2.5') || m.includes('scout')
   ) {
     return 'code';
   }
@@ -157,7 +156,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
 
   const task = detectTask(messages, body.model ?? '');
   const hasTools = body.tools && body.tools.length > 0;
-  console.log(`\n[📥 INBOUND] Model: ${body.model || 'unknown'} | Task: ${task} | Messages: ${messages.length}${hasTools ? ` | Tools: ${body.tools!.length}` : ''}`);
+  console.log(`\n[📥 INBOUND] Task: ${task} | Messages: ${messages.length}${hasTools ? ` | Tools: ${body.tools!.length}` : ''}`);
   const opts: RouteOptions = { messages };
   if (body.max_tokens) opts.maxTokens = body.max_tokens;
   if (body.tools) opts.tools = body.tools;
@@ -350,5 +349,6 @@ console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');
 console.log('[nimbus] POST /reset                 wipe config + re-run setup wizard');
 console.log('[nimbus] GET  /health               status + cooldowns');
+console.log(`\n☁️  Nimbus is running. Waiting for requests... (Ctrl+C to stop)\n`);
 
 process.on('SIGINT', () => { server.stop(); process.exit(0); });

@@ -70,7 +70,7 @@ export interface ModelProfile {
 //
 // NOTE: Cerebras llama-3.3-70b deprecated Feb 16 2026, removed from registry.
 // NOTE: NIM removed — finite one-time credit allotment (~1K-5K total), not sustainable.
-// ⚠️  Gemini 2.0 Flash + Flash-Lite REMOVED — retiring March 3 2026. Use 2.5 variants.
+// NOTE: Gemini 2.0 Flash + Flash-Lite retired March 3 2026, replaced by 2.5 variants.
 //
 // ⚠️  CRITICAL RATE LIMIT CORRECTIONS (actual vs. previously assumed):
 //   Mistral:   2 RPM shared across ALL Mistral models (was incorrectly set to 60 RPM).
@@ -197,12 +197,13 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
     },
     // ─── Fireworks (60 RPM shared, 12K output TPM) ────────────────────────────
     {
-      // Kimi K2: 262K context, instant speed, excellent at reasoning
+      // Kimi K2: 262K context, fast speed, deep reasoning capabilities
       provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
       model: 'accounts/fireworks/models/kimi-k2-instruct-0905',
       maxContext: 262144, maxOutputTokens: 8192,
       supportsTools: true,
       qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      isReasoningModel: true,
       strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
     {
@@ -276,6 +277,17 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       isReasoningModel: true,
       strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
+    // ─── Reasoning models ─────────────────────────────────────────────────────
+    {
+      // Deep reasoning for chat — slow but highest quality for hard questions
+      provider: 'sambanova', baseUrl: 'https://api.sambanova.ai/v1', envKey: 'FREE_SAMBANOVA_API_KEY',
+      model: 'DeepSeek-R1-0528',
+      maxContext: 131072, maxOutputTokens: 4096,
+      supportsTools: false,
+      qualityTier: 1, speedTier: 'slow', contextTier: 'xl',
+      isReasoningModel: true,
+      strengths: new Set(['chat', 'instruction_following']),
+    },
   ],
   code: [
     // ─── Quality tier 1: Best code models ─────────────────────────────────────
@@ -320,6 +332,7 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
       maxContext: 131072, maxOutputTokens: 8192,
       supportsTools: true,
       qualityTier: 1, speedTier: 'medium', contextTier: 'xl',
+      isReasoningModel: true,
       strengths: new Set(['code', 'instruction_following', 'long_context', 'tool_use']),
     },
     {
@@ -359,12 +372,13 @@ export const ALL_MODEL_PROFILES: Record<TaskType, ModelProfile[]> = {
     },
     // ─── Fireworks (60 RPM, 12K output TPM shared) ────────────────────────────
     {
-      // Kimi K2: 262K context — largest context in code pool
+      // Kimi K2: 262K context — largest context in code pool, deep reasoning
       provider: 'fireworks', baseUrl: 'https://api.fireworks.ai/inference/v1', envKey: 'FREE_FIREWORKS_API_KEY',
       model: 'accounts/fireworks/models/kimi-k2-instruct-0905',
       maxContext: 262144, maxOutputTokens: 8192,
       supportsTools: true,
       qualityTier: 1, speedTier: 'fast', contextTier: 'xl',
+      isReasoningModel: true,
       strengths: new Set(['code', 'chat', 'long_context', 'instruction_following', 'tool_use']),
     },
     {

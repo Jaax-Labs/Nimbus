@@ -2,6 +2,26 @@
 
 All notable changes to Nimbus are documented here.
 
+## [1.1.0] – 2026-02-28
+
+### Added
+- **Chat = Think, Code = Do routing philosophy**: chat tasks now unconditionally prefer reasoning models (+25 score), code tasks boost code-specialised models (+10) and tool proficiency (+5)
+- **DeepSeek R1-0528 in chat pool**: SambaNova's reasoning model now available for chat tasks (was code-only)
+- **Kimi K2 flagged as reasoning model**: all 4 K2 entries (Fireworks chat/code, Groq code) now correctly marked `isReasoningModel: true`
+
+### Fixed
+- **400-error cooldown scope**: cooldowns from 400 errors are now model-specific instead of provider-wide — one broken model no longer blocks sibling models on the same API key
+- **`detectTask` heuristic**: removed stale `gemini-2.0` model name match (model retired)
+- **Server doc header**: corrected stale task type names (`extract`/`analyze` → `code`/`chat`/`triage`)
+
+### Removed
+- Dead budget bootstrap entries for NIM, Together, and Hyperbolic (no active model profiles)
+- NIM-specific rate limit header parser (provider removed)
+
+### Changed
+- Cleaner router logs: consolidated race/success output, removed redundant per-request model echo
+- Speed scoring reduced for chat tasks so slow reasoning models aren't penalised
+
 ## [1.0.0] – 2026-02-28 — Public Launch
 
 ### Added
@@ -22,6 +42,5 @@ All notable changes to Nimbus are documented here.
 
 ### Known Limitations
 - Streaming uses fetch-then-chunk (compatible with all IDEs). Native SSE passthrough planned.
-- Function calling / tool use not currently proxied
 - Vision/multimodal inputs not forwarded
 - Embeddings not supported (chat completions only)
