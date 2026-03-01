@@ -13,9 +13,9 @@ Show HN: Nimbus – local proxy that turns free AI tiers (~$1k/mo value) into on
 
 **Body:**
 ```
-I got frustrated losing Cursor flow to 429 rate limits, so my co-founder and I built Nimbus.
+I wanted to try cursor, aider, opencode, kilo, cline etc but I wasn’t about to drop $$$ on separate subscriptions just to see which is better. So we decided to build a middleware layer that aggregates free-tier API sources into a single endpoint. One key to rule them all, zero dollars spent.
 
-It's a zero-dependency local proxy (localhost:7766) that aggregates free API tiers from Groq, Cerebras, Gemini, Fireworks, SambaNova, Mistral, and a few others — then exposes a single OpenAI-compatible endpoint to your IDE.
+It's a zero-dependency local proxy (localhost:7766) that aggregates free API tiers from Groq, Cerebras, Gemini, Fireworks, SambaNova, Mistral, and a few others — then exposes a single OpenAI-compatible endpoint to any AI dev tool that can point at an OpenAI endpoint.
 
 The combined free tiers are worth roughly ~$975/mo of compute. The main tricks:
 
