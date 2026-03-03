@@ -9,6 +9,7 @@ Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentic
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
 
+
 <div align="center">
   <img src="assets/mascot.png" alt="Nimbus the Mascot" width="400"/>
   <br/>
@@ -19,11 +20,15 @@ Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentic
   | **Speculating...** | **Rate Limited...** | **Dead Key...** |
 </div>
 
-Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are incredible resources for testing your AI projects and evaluating your prompts but it can be a hassle to set it all up perfectly. 
+Before you commit to a paid API, you need to know your prompts actually work. But testing across nine providers — each with its own keys, rate limits, and context windows — is overhead that gets in the way of the actual work.
 
-**Nimbus** fixes this. It is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your free API keys, and Nimbus (our puffy little mascot) handles the rest—exposing a single, unified, OpenAI-compatible endpoint that arbitrates between providers to guarantee you get the fastest possible response for testing.
+Nimbus removes that overhead. It runs locally, aggregates nine providers behind a single endpoint, and tells you exactly which model responded and how fast. Run the same prompt across providers, see what works, and iterate — without the setup friction slowing you down. That way when you're ready to go to production, you already know your prompts hold up.
 
-One API Key for you to use wherever.
+Nimbus is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your API keys, and Nimbus handles the rest — exposing a single, unified, OpenAI-compatible endpoint that arbitrates between providers to deliver the fastest available response for testing.
+
+## Primary Use Case
+
+Nimbus fits naturally into the prompt development workflow. Write a prompt, run it through Nimbus, and see how different models handle it. Adjust and rerun as you go. When you feel good about it, put it under some load and see how it holds up. By the time you reach for a production API key, you have a much clearer picture of what actually works — and what doesn't.
 
 <div align="center">
   <img src="demo.gif" alt="Nimbus routing demo" width="700"/>
@@ -49,14 +54,14 @@ Restart your terminal after installing, then continue below.
 
 ---
 
-## 🧠 Under the Hood (Why it never goes down)
-This isn't just a list of API endpoints. Nimbus is engineered for extreme fault tolerance:
+## 🧠 Under the Hood (Built for Reliability)
+This isn't just a list of API endpoints. Nimbus is engineered for fault tolerance:
 
-- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If Groq hangs, it fires a fallback to Cerebras while the first request is still pending. You always get the fastest successful response.
+- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If one provider hangs, it fires a fallback to the next while the first request is still pending. Nimbus returns the fastest successful response available.
 - **Micro-Mutex State Management**: When 20 concurrent requests hit a 429 Rate Limit at the exact same millisecond, Nimbus queues the cooldown states safely to disk (`~/.free-router/config.json`) without race conditions.
-- **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output so your code generation never fails.
+- **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output to keep your code generation running.
 - **Pre-Flight Context Estimation**: A zero-dependency heuristic tokenizer calculates your prompt size before sending. It won't waste time sending a 100k token codebase to an 8k context model.
-- **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so strict clients like Cursor don't time out or crash. Nimbus buffers the provider response and streams it back to your IDE — a deliberate design choice for stability across providers that don't natively support streaming on free tiers.
+- **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so compatible clients remain stable. Nimbus buffers the provider response and streams it back to your IDE — a deliberate design choice for stability across all provider configurations.
 - **Session Affinity**: Nimbus tracks which provider is winning for your current coding session (via system prompt fingerprint) and routes subsequent turns to the same provider — preventing quality drops mid-conversation.
 
 ---
@@ -108,7 +113,7 @@ Once Nimbus is running, point your IDE at it:
 
 - **Base URL**: `http://localhost:7766/v1`
 - **API Key**: The `sk-fr-...` key shown at the end of setup
-- **Model**: `code`, `chat`, or `triage` (or leave it as `gpt-4o` — Nimbus aliases it automatically)
+- **Model**: `code`, `chat`, or `triage` (or use any common model name — Nimbus aliases it automatically)
 
 **Step-by-step guides for each IDE:**
 
@@ -163,14 +168,3 @@ Start-Process bun -ArgumentList "start" -WindowStyle Hidden
 ```
 
 ---
-
-
-
-```bash
-bun test tests/sse.test.ts
-bun run scripts/stress.ts
-```
-
----
-
-
