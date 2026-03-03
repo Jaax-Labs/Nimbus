@@ -1,6 +1,10 @@
 # Nimbus ☁️
 **The puffy little router connects to everything.**
 
+## ⚖️ Legal & ToS Disclaimer
+Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentication, pool keys across users, or provide API access on its own. It is a local routing utility. You are solely responsible for ensuring that your usage complies with the Terms of Service of each respective API provider you configure.
+
+
 [![CI](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
@@ -15,11 +19,11 @@
   | **Speculating...** | **Rate Limited...** | **Dead Key...** |
 </div>
 
-Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are incredible resources. But if you try to plug them directly into an IDE like Cursor or Continue.dev, you will constantly hit 429 rate limits, context window errors, and dead keys that shatter your workflow.
+Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are incredible resources for testing your AI projects and evaluating your prompts but it can be a hassle to set it all up perfectly. 
 
-**Nimbus** fixes this. It is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your free API keys, and Nimbus (our puffy little mascot) handles the rest—exposing a single, unified, OpenAI-compatible endpoint that aggressively arbitrates between providers to guarantee you get the fastest possible response—for free, forever.
+**Nimbus** fixes this. It is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your free API keys, and Nimbus (our puffy little mascot) handles the rest—exposing a single, unified, OpenAI-compatible endpoint that arbitrates between providers to guarantee you get the fastest possible response for testing.
 
-No centralized proxy. No subscription fees. No global IP bans.
+One API Key for you to use wherever.
 
 <div align="center">
   <img src="demo.gif" alt="Nimbus routing demo" width="700"/>
@@ -45,13 +49,6 @@ Restart your terminal after installing, then continue below.
 
 ---
 
-## 💰 What You're Actually Getting (For Free)
-
-Most developers pay $20/month for Cursor Pro and still hit limits. The big AI labs are quietly giving away free compute tiers — Nimbus collects all of them and puts them to work for you.
-
-
----
-
 ## 🧠 Under the Hood (Why it never goes down)
 This isn't just a list of API endpoints. Nimbus is engineered for extreme fault tolerance:
 
@@ -60,7 +57,6 @@ This isn't just a list of API endpoints. Nimbus is engineered for extreme fault 
 - **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output so your code generation never fails.
 - **Pre-Flight Context Estimation**: A zero-dependency heuristic tokenizer calculates your prompt size before sending. It won't waste time sending a 100k token codebase to an 8k context model.
 - **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so strict clients like Cursor don't time out or crash. Nimbus buffers the provider response and streams it back to your IDE — a deliberate design choice for stability across providers that don't natively support streaming on free tiers.
-- **Model Aliasing**: Ask for `gpt-4o` or `claude-3.5-sonnet`. Nimbus silently intercepts the request and routes it to an equivalent free model (like DeepSeek V3 or Qwen3).
 - **Session Affinity**: Nimbus tracks which provider is winning for your current coding session (via system prompt fingerprint) and routes subsequent turns to the same provider — preventing quality drops mid-conversation.
 
 ---
@@ -177,8 +173,4 @@ bun run scripts/stress.ts
 
 ---
 
-## ⚖️ Legal & ToS Disclaimer
-Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentication, pool keys across users, or provide API access on its own. It is a local routing utility. You are solely responsible for ensuring that your usage complies with the Terms of Service of each respective API provider you configure.
 
----
-Built for the developers who refuse to pay for compute.
