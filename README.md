@@ -1,5 +1,5 @@
 # Nimbus ☁️
-**The puffy little router that saves you money.**
+**The puffy little router connects to everything.**
 
 [![CI](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -49,19 +49,6 @@ Restart your terminal after installing, then continue below.
 
 Most developers pay $20/month for Cursor Pro and still hit limits. The big AI labs are quietly giving away free compute tiers — Nimbus collects all of them and puts them to work for you.
 
-| Provider | Key Models | Context | Free Tier | Est. Monthly Value |
-|:---|:---|:---:|:---|---:|
-| **Cerebras** | GPT-OSS-120B | 131K | 1M tokens/day | ~$200/mo |
-| **Groq** | Llama 3.3 70B, Kimi K2, Qwen3 | 131K | 1K–14K req/day | ~$150/mo |
-| **Gemini** | 2.5 Flash (1M context!) | 1M | 1,500 req/day | ~$200/mo |
-| **Fireworks** | Kimi K2, DeepSeek V3.2 | 262K | 60 RPM | ~$150/mo |
-| **SambaNova** | DeepSeek V3 + R1-0528 | 131K | 30 RPM | ~$100/mo |
-| **Mistral** | Codestral, devstral | 256K | Free tier | ~$75/mo |
-| **GitHub** | GPT-4.1 | 8K | 150 req/day | ~$50/mo |
-| **AI21** | Jamba 256K | 256K | Free tier | ~$30/mo |
-| | | | **Total** | **~$955/mo** |
-
-Nimbus races all of them against each other on every request and takes whichever responds first.
 
 ---
 
@@ -181,9 +168,7 @@ Start-Process bun -ArgumentList "start" -WindowStyle Hidden
 
 ---
 
-## 🧪 Running the Stress Test
 
-Want to see it dodge rate limits in real-time? Fire 20 heavy concurrent requests at the proxy:
 
 ```bash
 bun test tests/sse.test.ts
