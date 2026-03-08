@@ -265,7 +265,7 @@ function parseRateLimitHeaders(provider: string, envKey: string, headers: Header
 
 // ─── Score-Based Routing ──────────────────────────────────────────────────────
 
-interface RequestContext {
+export interface RequestContext {
   promptTokens: number;
   maxTokens: number;
   hasTools: boolean;
@@ -283,7 +283,7 @@ interface RequestContext {
  * Signals: error messages, debug intent, architecture questions, long prompts,
  * or deep multi-turn conversations.
  */
-function detectComplexity(messages: Array<{ role: string; content: string }>): 'simple' | 'complex' {
+export function detectComplexity(messages: Array<{ role: string; content: string }>): 'simple' | 'complex' {
   const text = messages.map(m => m.content).join(' ').toLowerCase();
   const tokens = estimateTokenCount(messages);
   const userTurns = messages.filter(m => m.role === 'user').length;
@@ -429,7 +429,7 @@ const USER_AGENTS = [
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3.1 Safari/605.1.15',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0'
 ];
-const INSTANCE_USER_AGENT = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+export const INSTANCE_USER_AGENT = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
 
 // ─── Mistral Tool ID Normalization ────────────────────────────────────────────
 // Mistral requires tool_call IDs to be alphanumeric (no hyphens/special chars).
@@ -471,7 +471,7 @@ function normalizeMistralToolIds(
 
 // ─── Core fetch ───────────────────────────────────────────────────────────────
 
-async function callProvider(
+export async function callProvider(
   target: ModelProfile,
   messages: Array<{ role: string; content: string }>,
   maxTokens: number,
@@ -997,6 +997,15 @@ export function routerStatus() {
 // ─── Test-only infrastructure ─────────────────────────────────────────────────
 
 let _activeRoutes: Record<TaskType, ModelProfile[]> = ALL_MODEL_PROFILES;
+
+export function setActiveRoutes(routes: Record<TaskType, ModelProfile[]>) {
+  _activeRoutes = routes;
+}
+
+export function getProviderBudget(envKey: string): ProviderBudget | undefined {
+  const budget = providerBudgets.get(envKey);
+  return budget ? { ...budget } : undefined;
+}
 
 export function _testSetRoutes(newRoutes: Record<TaskType, ModelProfile[]>) {
   if (process.env.NODE_ENV !== 'test') throw new Error('_testSetRoutes is test-only');

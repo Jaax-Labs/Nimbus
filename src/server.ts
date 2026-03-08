@@ -84,7 +84,7 @@ const TRIAGE_MODEL_TOKENS = ['haiku', 'gpt-3.5', '-mini', 'flash-lite', '-3b', '
  *   3. Content signals: code blocks, file extensions, coding phrases in system prompt
  *   4. Model name heuristics as final fallback
  */
-function detectTask(messages: Array<{ role: string; content: string }>, modelHint: string): TaskType {
+export function detectTask(messages: Array<{ role: string; content: string }>, modelHint: string): TaskType {
   const m = modelHint.toLowerCase();
 
   // 1. Explicit task name takes absolute priority
@@ -324,6 +324,37 @@ async function handleReset(): Promise<Response> {
   });
 }
 
+/** Lazy-cached eval module import (avoids loading eval.ts at server startup) */
+let _evalModule: typeof import('./eval.js') | null = null;
+async function getEvalModule() {
+  if (!_evalModule) _evalModule = await import('./eval.js');
+  return _evalModule;
+}
+
+/** Eval endpoint for programmatic benchmarking */
+async function handleEval(req: Request): Promise<Response> {
+  if (!checkAuth(req)) {
+    return Response.json({ error: { message: 'Invalid API key', type: 'invalid_request_error' } }, { status: 401 });
+  }
+
+  let body: { messages?: Array<{ role: string; content: string }>; options?: Record<string, unknown> };
+  try {
+    body = await req.json() as typeof body;
+  } catch {
+    return Response.json({ error: { message: 'Invalid JSON', type: 'invalid_request_error' } }, { status: 400 });
+  }
+
+  const messages = body.messages ?? [];
+  if (messages.length === 0) {
+    return Response.json({ error: { message: 'messages array is empty', type: 'invalid_request_error' } }, { status: 400 });
+  }
+
+  const apiKeys = readConfig().keys;
+  const { runEval } = await getEvalModule();
+  const report = await runEval(messages, apiKeys, body.options ?? {});
+  return Response.json(report, { headers: { 'Content-Type': 'application/json' } });
+}
+
 // ─── Server ───────────────────────────────────────────────────────────────────
 
 await runSetupWizard(readConfig());
@@ -333,6 +364,7 @@ const server = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     if (req.method === 'POST' && url.pathname === '/v1/chat/completions') return handleOpenAI(req);
+    if (req.method === 'POST' && url.pathname === '/v1/eval/completions') return handleEval(req);
     if (req.method === 'POST' && url.pathname === '/route') return handleRoute(req);
     if (req.method === 'POST' && url.pathname === '/reset') return handleReset();
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) return handleHealth();
@@ -347,6 +379,7 @@ console.log(`[nimbus] Listening on http://localhost:${PORT}`);
 console.log(`[nimbus] Auth: ${totalKeys > 0 ? `${totalKeys} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
 console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo Code)');
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');
+console.log('[nimbus] POST /v1/eval/completions   eval mode — benchmark all providers');
 console.log('[nimbus] POST /reset                 wipe config + re-run setup wizard');
 console.log('[nimbus] GET  /health               status + cooldowns');
 console.log(`\n☁️  Nimbus is running. Waiting for requests... (Ctrl+C to stop)\n`);

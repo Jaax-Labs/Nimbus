@@ -11,6 +11,7 @@
     "reset": "bun src/reset.ts",
     "keygen": "bun scripts/keygen.ts",
     "build": "bun scripts/build.ts",
+    "eval": "bun src/eval-cli.ts",
     "test": "bun test"
   },
   "engines": {
