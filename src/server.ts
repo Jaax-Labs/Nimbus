@@ -39,6 +39,14 @@ export { runSetupWizard } from './setup.js';
 
 const PORT = parseInt(process.env.FREE_ROUTER_PORT ?? '7766', 10);
 
+function openAIError(status: number, message: string, type = 'server_error') {
+  return Response.json({ error: { message, type } }, { status });
+}
+
+function plainError(status: number, message: string) {
+  return Response.json({ error: message }, { status });
+}
+
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
 const validKeys = new Set<string>(
@@ -125,7 +133,7 @@ export function detectTask(messages: Array<{ role: string; content: string }>, m
 /** OpenAI-compatible endpoint for Cursor, Kilo Code, Continue.dev, etc. */
 async function handleOpenAI(req: Request): Promise<Response> {
   if (!checkAuth(req)) {
-    return Response.json({ error: { message: 'Invalid API key', type: 'invalid_request_error' } }, { status: 401 });
+    return openAIError(401, 'Invalid API key', 'invalid_request_error');
   }
 
   type OpenAIBody = {
@@ -141,12 +149,12 @@ async function handleOpenAI(req: Request): Promise<Response> {
   try {
     body = await req.json() as OpenAIBody;
   } catch {
-    return Response.json({ error: { message: 'Invalid JSON', type: 'invalid_request_error' } }, { status: 400 });
+    return openAIError(400, 'Invalid JSON', 'invalid_request_error');
   }
 
   const messages = body.messages ?? [];
   if (messages.length === 0) {
-    return Response.json({ error: { message: 'messages array is empty', type: 'invalid_request_error' } }, { status: 400 });
+    return openAIError(400, 'messages array is empty', 'invalid_request_error');
   }
 
   // Extract last user message for logging/signature, but pass full conversation to the router
@@ -170,7 +178,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
       result = await freeRoute(task, prompt, opts, apiKeys);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return Response.json({ error: { message: msg, type: 'server_error' } }, { status: 503 });
+      return openAIError(503, msg);
     }
     const streamId = `chatcmpl-${crypto.randomUUID()}`;
 
@@ -230,7 +238,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
     result = await freeRoute(task, prompt, opts, apiKeys);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return Response.json({ error: { message: msg, type: 'server_error' } }, { status: 503 });
+    return openAIError(503, msg);
   }
 
   const model = result.winnerModel ?? body.model ?? 'fr-analyze';
@@ -245,11 +253,11 @@ async function handleOpenAI(req: Request): Promise<Response> {
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message, finish_reason: result.tool_calls ? 'tool_calls' : 'stop' }],
-    usage: {
-      prompt_tokens: estimateTokenCount(messages, opts.tools),
-      completion_tokens: Math.ceil(result.content.length / 4),
-      total_tokens: estimateTokenCount(messages, opts.tools) + Math.ceil(result.content.length / 4),
-    },
+    usage: (() => {
+      const promptTokens = estimateTokenCount(messages, opts.tools);
+      const completionTokens = Math.ceil(result.content.length / 4);
+      return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
+    })(),
     _router: { task, model: result.winnerModel, latencyMs: Date.now() - start },
   });
 }
@@ -257,7 +265,7 @@ async function handleOpenAI(req: Request): Promise<Response> {
 /** Raw endpoint for scripts */
 async function handleRoute(req: Request): Promise<Response> {
   if (!checkAuth(req)) {
-    return Response.json({ error: 'Invalid API key' }, { status: 401 });
+    return plainError(401, 'Invalid API key');
   }
 
   type RouteBody = { task: TaskType; prompt: string; options?: RouteOptions };
@@ -265,16 +273,16 @@ async function handleRoute(req: Request): Promise<Response> {
   try {
     body = await req.json() as RouteBody;
   } catch {
-    return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return plainError(400, 'Invalid JSON body');
   }
 
   const { task, prompt, options } = body;
   console.log(`\n[📥 INBOUND] Raw Route Task: ${task} | Prompt Length: ${prompt.length}`);
   if (!task || !prompt) {
-    return Response.json({ error: 'Missing required fields: task, prompt' }, { status: 400 });
+    return plainError(400, 'Missing required fields: task, prompt');
   }
   if (!['triage', 'chat', 'code'].includes(task)) {
-    return Response.json({ error: 'task must be: triage | chat | code' }, { status: 400 });
+    return plainError(400, 'task must be: triage | chat | code');
   }
 
   const start = Date.now();
@@ -283,7 +291,7 @@ async function handleRoute(req: Request): Promise<Response> {
     return Response.json({ result: result.content, latencyMs: Date.now() - start });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return Response.json({ error: msg }, { status: 503 });
+    return plainError(503, msg);
   }
 }
 
@@ -368,7 +376,7 @@ const server = Bun.serve({
     if (req.method === 'POST' && url.pathname === '/route') return handleRoute(req);
     if (req.method === 'POST' && url.pathname === '/reset') return handleReset();
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) return handleHealth();
-    return Response.json({ error: 'Not found' }, { status: 404 });
+    return plainError(404, 'Not found');
   },
 });
 
