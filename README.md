@@ -196,4 +196,3 @@ bun run scripts/stress.ts
 Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentication, pool keys across users, or provide API access on its own. It is a local routing utility. You are solely responsible for ensuring that your usage complies with the Terms of Service of each respective API provider you configure.
 
 ---
-Built for the developers who refuse to pay for compute.
