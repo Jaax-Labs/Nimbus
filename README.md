@@ -9,7 +9,6 @@ Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentic
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
 
-
 <div align="center">
   <img src="assets/mascot.png" alt="Nimbus the Mascot" width="400"/>
   <br/>

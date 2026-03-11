@@ -21,10 +21,14 @@ import {
   estimateTokenCount,
   detectComplexity,
   getProviderBudget,
+  passesHardFilters,
   INSTANCE_USER_AGENT,
 } from './router.js';
 
 import { readConfig } from './config.js';
+import { runPreflight, logPreflightSummary, formatPreflightMarkdown, type PreflightReport } from './eval-preflight.js';
+import { runFilters, stripCodeFences, formatFilterSummary, formatFilterConsole, type FilterResult, type CustomCheck, type CompiledCheck } from './eval-filters.js';
+import { ANSI, pad, rpad, stripThinkingTags } from './eval-format.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -32,6 +36,7 @@ export interface EvalOptions {
   task?: TaskType;
   noJudge?: boolean;
   batchSize?: number;
+  checks?: CustomCheck[];
 }
 
 export interface EvalResult {
@@ -44,6 +49,7 @@ export interface EvalResult {
   outputTokens: number;
   inputTokens: number;
   schemaAdherence: boolean | null; // null if not a JSON prompt
+  filters: FilterResult | null;
   judgeScore: number | null;
   judgeReason: string | null;
   error: string | null;
@@ -55,6 +61,7 @@ export interface EvalReport {
   modelCount: number;
   totalTimeMs: number;
   judgeModel: string | null;
+  preflightReport: PreflightReport | null;
   results: EvalResult[];
 }
 
@@ -90,8 +97,12 @@ export function selectBestPerProvider(
   const providerBest = new Map<string, { profile: ModelProfile; score: number }>();
 
   for (const profile of pool) {
-    if (config.deadKeys.includes(profile.envKey)) continue;
     if (!apiKeys[profile.envKey]) continue;
+
+    // Reuse the same hard filters freeRoute() applies (deadKeys, cooldowns, budget, context fit)
+    if (!passesHardFilters(profile, promptTokens, MAX_TOKENS[task], { deadKeys: config.deadKeys, cooldowns: config.cooldowns ?? {} }, Date.now())) {
+      continue;
+    }
 
     const budget = getProviderBudget(profile.envKey);
     const score = scoreCandidate(profile, ctx, budget);
@@ -205,7 +216,7 @@ async function callProviderStreaming(
     const totalLatencyMs = performance.now() - startTime;
 
     // Strip thinking tags if present
-    const content = accumulated.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const content = stripThinkingTags(accumulated);
     const outputTokens = Math.ceil(content.length / 4);
     const tps = totalLatencyMs > 0 ? (outputTokens / (totalLatencyMs / 1000)) : null;
 
@@ -245,10 +256,17 @@ async function executeBatched(
   task: TaskType,
   apiKeys: Record<string, string>,
   batchSize: number = 3,
+  customChecks?: CustomCheck[],
 ): Promise<EvalResult[]> {
   const maxTokens = MAX_TOKENS[task];
   const inputTokens = estimateTokenCount(messages);
   const results: EvalResult[] = [];
+
+  // Pre-compile custom check regexes once (not per-model)
+  const compiledChecks: CompiledCheck[] | undefined = customChecks?.map(c => ({
+    ...c,
+    compiled: c.type === 'regex' ? (() => { try { return new RegExp(c.value); } catch { return null; } })() : null,
+  }));
 
   // Pre-compute schema check once (not per-model)
   const lastMsg = messages[messages.length - 1]?.content ?? '';
@@ -285,6 +303,9 @@ async function executeBatched(
             }
           }
 
+          // Run Layer 1 deterministic filters
+          const filters = runFilters(sr.content, task, lastMsg, compiledChecks);
+
           return {
             model: model.model,
             provider: model.provider,
@@ -295,6 +316,7 @@ async function executeBatched(
             outputTokens: sr.outputTokens,
             inputTokens,
             schemaAdherence,
+            filters,
             judgeScore: null,
             judgeReason: null,
             error: null,
@@ -312,6 +334,7 @@ async function executeBatched(
             outputTokens: 0,
             inputTokens,
             schemaAdherence: null,
+            filters: null,
             judgeScore: null,
             judgeReason: null,
             error: msg,
@@ -336,6 +359,7 @@ async function executeBatched(
           outputTokens: 0,
           inputTokens,
           schemaAdherence: null,
+          filters: null,
           judgeScore: null,
           judgeReason: null,
           error: String(outcome.reason),
@@ -440,8 +464,8 @@ Output format:
     let raw = data.choices?.[0]?.message?.content ?? '';
 
     // Strip thinking tags and markdown code blocks
-    raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-    raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    raw = stripThinkingTags(raw);
+    raw = stripCodeFences(raw);
 
     let parsed: { evaluations: Array<{ label: string; score: number; reason: string }> };
     try {
@@ -509,16 +533,22 @@ export function formatMarkdownReport(report: EvalReport): string {
   if (report.judgeModel) md += ` | **Judge:** ${report.judgeModel}`;
   md += '\n\n';
 
+  // Pre-flight summary
+  if (report.preflightReport) {
+    md += formatPreflightMarkdown(report.preflightReport);
+  }
+
   // Table header
-  md += `| # | Model | Provider | TTFT | TPS | Tokens | Latency | Judge | Snippet |\n`;
-  md += `|---|-------|----------|------|-----|--------|---------|-------|---------|\n`;
+  md += `| # | Model | Provider | TTFT | TPS | Tokens | Latency | Judge | Checks | Snippet |\n`;
+  md += `|---|-------|----------|------|-----|--------|---------|-------|--------|---------|\n`;
 
   sorted.forEach((r, i) => {
     const ttft = r.ttftMs !== null ? `${r.ttftMs}ms` : 'n/a';
     const tps = r.tps !== null ? `${r.tps}` : 'n/a';
     const judge = r.judgeScore !== null ? `${r.judgeScore}/10` : r.judgeReason ?? 'n/a';
+    const checks = r.filters ? formatFilterSummary(r.filters) : 'n/a';
     const snippet = formatSnippet(r.content);
-    md += `| ${i + 1} | ${r.model} | ${r.provider} | ${ttft} | ${tps} | ${r.outputTokens} | ${r.totalLatencyMs}ms | ${judge} | ${snippet} |\n`;
+    md += `| ${i + 1} | ${r.model} | ${r.provider} | ${ttft} | ${tps} | ${r.outputTokens} | ${r.totalLatencyMs}ms | ${judge} | ${checks} | ${snippet} |\n`;
   });
 
   if (failed.length > 0) {
@@ -543,14 +573,7 @@ export function formatConsoleReport(report: EvalReport): string {
   const sorted = sortResults(report.results);
   const failed = report.results.filter(r => r.error);
 
-  // ANSI colors
-  const BOLD = '\x1b[1m';
-  const DIM = '\x1b[2m';
-  const GREEN = '\x1b[32m';
-  const YELLOW = '\x1b[33m';
-  const RED = '\x1b[31m';
-  const CYAN = '\x1b[36m';
-  const RESET = '\x1b[0m';
+  const { BOLD, DIM, GREEN, YELLOW, RED, CYAN, RESET } = ANSI;
 
   let out = '';
   out += `\n${BOLD}${CYAN}=== Nimbus Eval Report ===${RESET}\n`;
@@ -560,20 +583,18 @@ export function formatConsoleReport(report: EvalReport): string {
   out += '\n\n';
 
   // Header
-  const pad = (s: string, n: number) => s.padEnd(n);
-  const rpad = (s: string, n: number) => s.padStart(n);
-
-  out += `${BOLD}  # ${pad('Model', 45)} ${pad('Provider', 12)} ${rpad('TTFT', 8)} ${rpad('TPS', 8)} ${rpad('Tokens', 8)} ${rpad('Latency', 10)} ${rpad('Judge', 8)}${RESET}\n`;
-  out += `${'─'.repeat(110)}\n`;
+  out += `${BOLD}  # ${pad('Model', 45)} ${pad('Provider', 12)} ${rpad('TTFT', 8)} ${rpad('TPS', 8)} ${rpad('Tokens', 8)} ${rpad('Latency', 10)} ${rpad('Judge', 8)}  Checks${RESET}\n`;
+  out += `${'─'.repeat(130)}\n`;
 
   sorted.forEach((r, i) => {
     const rank = `${i + 1}`.padStart(3);
     const ttft = r.ttftMs !== null ? `${r.ttftMs}ms` : 'n/a';
     const tps = r.tps !== null ? `${r.tps}` : 'n/a';
     const judge = r.judgeScore !== null ? `${r.judgeScore}/10` : 'n/a';
+    const checks = r.filters ? formatFilterConsole(r.filters) : 'n/a';
     const color = i === 0 ? GREEN : i < 3 ? YELLOW : '';
     const reset = color ? RESET : '';
-    out += `${color} ${rank} ${pad(r.model, 45)} ${pad(r.provider, 12)} ${rpad(ttft, 8)} ${rpad(tps, 8)} ${rpad(String(r.outputTokens), 8)} ${rpad(r.totalLatencyMs + 'ms', 10)} ${rpad(judge, 8)}${reset}\n`;
+    out += `${color} ${rank} ${pad(r.model, 45)} ${pad(r.provider, 12)} ${rpad(ttft, 8)} ${rpad(tps, 8)} ${rpad(String(r.outputTokens), 8)} ${rpad(r.totalLatencyMs + 'ms', 10)} ${rpad(judge, 8)}${reset}  ${checks}\n`;
   });
 
   if (failed.length > 0) {
@@ -607,8 +628,18 @@ export async function runEval(
   console.log(`\n[eval] Starting eval — task: ${task}, prompt: "${prompt.slice(0, 80)}..."`);
 
   // Select best model per provider
-  const models = selectBestPerProvider(task, messages, apiKeys);
+  let models = selectBestPerProvider(task, messages, apiKeys);
   console.log(`[eval] Selected ${models.length} models: ${models.map(m => `${m.provider}/${m.model}`).join(', ')}`);
+
+  // Pre-flight budget check — exclude exhausted/dead providers
+  const preflightReport = runPreflight(models, apiKeys);
+  logPreflightSummary(preflightReport);
+
+  // Filter out excluded providers
+  if (preflightReport.excludedProviders.length > 0) {
+    const excluded = new Set(preflightReport.excludedProviders);
+    models = models.filter(m => !excluded.has(m.provider));
+  }
 
   if (models.length === 0) {
     return {
@@ -617,6 +648,7 @@ export async function runEval(
       modelCount: 0,
       totalTimeMs: 0,
       judgeModel: null,
+      preflightReport,
       results: [],
     };
   }
@@ -630,6 +662,7 @@ export async function runEval(
     task,
     apiKeys,
     options.batchSize ?? 3,
+    options.checks,
   );
 
   // Run judge (unless --no-judge)
@@ -649,6 +682,7 @@ export async function runEval(
     modelCount: models.length,
     totalTimeMs,
     judgeModel,
+    preflightReport,
     results,
   };
 }

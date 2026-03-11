@@ -6,6 +6,7 @@
  */
 
 import { updateConfigSafe, readConfig, type RouterConfig } from './config.js';
+import { configureIDE, IDE_REGISTRY } from './ide-config.js';
 import * as readline from 'readline/promises';
 import * as crypto from 'crypto';
 import { exec } from 'child_process';
@@ -336,7 +337,41 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
   console.log(`  2. Connect your IDE:     ${cyan}https://github.com/Jaax-Labs/nimbus-router/tree/main/docs${R}`);
   console.log(`  3. Background it later:  ${dim}Ctrl+C, then: nohup bun start > nimbus.log 2>&1 &${R}\n`);
 
+  // ── IDE configuration prompt ──────────────────────────────────────────────
+  const ideRl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  console.log(`${bold}${white}Which IDE are you using?${R}\n`);
+  const ideEntries = IDE_REGISTRY;
+  for (let i = 0; i < ideEntries.length; i++) {
+    console.log(`  ${cyan}[${i + 1}]${R} ${ideEntries[i].name}`);
+  }
+  console.log(`  ${dim}[s] Skip${R}\n`);
+
+  const ideChoice = await ideRl.question(`  ${bold}❯ ${R}`);
+  ideRl.close();
+
+  if (ideChoice.toLowerCase() !== 's' && ideChoice.trim() !== '') {
+    const idx = parseInt(ideChoice, 10) - 1;
+    if (idx >= 0 && idx < ideEntries.length) {
+      const ide = ideEntries[idx];
+      const authKey = readConfig().keys['ROUTER_AUTH_KEY']!;
+      const result = configureIDE(ide.id, authKey);
+      if (result.auto) {
+        console.log(`\n  ${green}✓${R} ${ide.name} configured → ${dim}${result.configPath}${R}`);
+      } else {
+        console.log(`\n  ${bold}${white}Configure ${ide.name} manually:${R}\n`);
+        console.log(`  ${cyan}Base URL${R}   http://localhost:7766/v1`);
+        console.log(`  ${cyan}API Key${R}    ${bold}${authKey}${R}`);
+        console.log(`  ${cyan}Model${R}      ${bold}code${R}\n`);
+        for (const step of result.steps) {
+          console.log(`  ${dim}→${R} ${step}`);
+        }
+      }
+    }
+  }
+
+  console.log();
   console.log(`${dim}To add more providers: bun add${R}`);
+  console.log(`${dim}To reconfigure IDE: bun bootstrap${R}`);
   console.log(`${dim}${'─'.repeat(60)}${R}`);
   console.log(`${dim}Starting server...${R}\n`);
 }

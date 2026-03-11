@@ -31,6 +31,8 @@
 import { freeRoute, routerStatus, estimateTokenCount, type TaskType, type RouteOptions, type ProviderResponse } from './router.js';
 import { readConfig, writeConfig, updateConfigSafe, CONFIG_DIR, CONFIG_FILE, type RouterConfig } from './config.js';
 import { runSetupWizard } from './setup.js';
+import { ALL_MODEL_PROFILES_FLAT } from './profiles.js';
+import { runPreflight, logPreflightSummary, type PreflightReport } from './eval-preflight.js';
 import * as crypto from 'crypto';
 
 // Re-export so existing consumers of server.ts don't break
@@ -38,6 +40,9 @@ export { readConfig, writeConfig, updateConfigSafe, CONFIG_DIR, CONFIG_FILE, typ
 export { runSetupWizard } from './setup.js';
 
 const PORT = parseInt(process.env.FREE_ROUTER_PORT ?? '7766', 10);
+
+// ─── Eval Gate ────────────────────────────────────────────────────────────────
+const evalEnabled = process.argv.includes('--eval');
 
 function openAIError(status: number, message: string, type = 'server_error') {
   return Response.json({ error: { message, type } }, { status });
@@ -295,16 +300,39 @@ async function handleRoute(req: Request): Promise<Response> {
   }
 }
 
+// Cache preflight for /health to avoid repeated computation when polled frequently
+let _healthPreflight: { data: PreflightReport; at: number } | null = null;
+function getHealthPreflight(): PreflightReport {
+  const now = Date.now();
+  if (!_healthPreflight || now - _healthPreflight.at > 30_000) {
+    _healthPreflight = { data: runPreflight(ALL_MODEL_PROFILES_FLAT, readConfig().keys), at: now };
+  }
+  return _healthPreflight.data;
+}
+
 function handleHealth(): Response {
+  const config = readConfig();
+  const preflight = getHealthPreflight();
   return Response.json({
     status: 'ok',
     port: PORT,
     auth: (() => {
-      const configKey = readConfig().keys['ROUTER_AUTH_KEY'];
+      const configKey = config.keys['ROUTER_AUTH_KEY'];
       const total = validKeys.size + (configKey ? 1 : 0);
       return total > 0 ? `${total} key(s) configured` : 'open (no keys set)';
     })(),
     ...routerStatus(),
+    preflight: {
+      eligible: preflight.entries.length,
+      excluded: preflight.excludedProviders,
+      warnings: preflight.entries.filter(e => e.warning).map(e => ({
+        provider: e.provider,
+        model: e.model,
+        warning: e.warning,
+        rpdRemaining: e.rpdRemaining,
+        budgetSource: e.budgetSource,
+      })),
+    },
     timestamp: new Date().toISOString(),
   });
 }
@@ -341,6 +369,13 @@ async function getEvalModule() {
 
 /** Eval endpoint for programmatic benchmarking */
 async function handleEval(req: Request): Promise<Response> {
+  if (!evalEnabled) {
+    return Response.json(
+      { error: 'Eval mode is not enabled. Start Nimbus with --eval to activate.' },
+      { status: 400 },
+    );
+  }
+
   if (!checkAuth(req)) {
     return Response.json({ error: { message: 'Invalid API key', type: 'invalid_request_error' } }, { status: 401 });
   }
@@ -367,6 +402,10 @@ async function handleEval(req: Request): Promise<Response> {
 
 await runSetupWizard(readConfig());
 
+// Pre-flight budget check at startup
+const startupPreflight = runPreflight(ALL_MODEL_PROFILES_FLAT, readConfig().keys);
+logPreflightSummary(startupPreflight);
+
 const server = Bun.serve({
   port: PORT,
   async fetch(req) {
@@ -385,9 +424,10 @@ const hasConfigKey = !!startupConfig.keys['ROUTER_AUTH_KEY'];
 const totalKeys = validKeys.size + (hasConfigKey ? 1 : 0);
 console.log(`[nimbus] Listening on http://localhost:${PORT}`);
 console.log(`[nimbus] Auth: ${totalKeys > 0 ? `${totalKeys} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
+console.log(`[nimbus] Eval endpoint: ${evalEnabled ? 'ACTIVE (--eval flag detected)' : 'DISABLED (start with --eval to activate)'}`);
 console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo Code)');
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');
-console.log('[nimbus] POST /v1/eval/completions   eval mode — benchmark all providers');
+console.log(`[nimbus] POST /v1/eval/completions   eval mode — ${evalEnabled ? 'enabled' : 'disabled'}`);
 console.log('[nimbus] POST /reset                 wipe config + re-run setup wizard');
 console.log('[nimbus] GET  /health               status + cooldowns');
 console.log(`\n☁️  Nimbus is running. Waiting for requests... (Ctrl+C to stop)\n`);

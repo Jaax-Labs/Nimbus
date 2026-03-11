@@ -357,7 +357,7 @@ function isCooledDown(target: ModelProfile, config: { cooldowns: Record<string, 
 }
 
 /** Hard-filter a target: returns false if the target should be excluded from routing. */
-function passesHardFilters(
+export function passesHardFilters(
   target: ModelProfile,
   requiredTokens: number,
   maxTokens: number,
