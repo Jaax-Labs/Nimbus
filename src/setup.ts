@@ -6,6 +6,9 @@
  */
 
 import { updateConfigSafe, readConfig, type RouterConfig } from './config.js';
+import { validateProviderKey } from './validate.js';
+import { runIdeSetup } from './ide-setup.js';
+import { offerAutostart } from './autostart.js';
 import * as readline from 'readline/promises';
 import * as crypto from 'crypto';
 import { exec } from 'child_process';
@@ -34,9 +37,6 @@ interface ProviderDef {
   valuePerMonth: number;    // Conservative monthly commercial equivalent ($)
   tip: string;              // Proactive hint shown before they open the dashboard
   faq: Array<{ keywords: string[]; answer: string }>;
-  accountIdEnv?: string;
-  accountIdLabel?: string;
-  accountIdHint?: string;
 }
 
 const PROVIDERS: ProviderDef[] = [
@@ -151,23 +151,6 @@ const PROVIDERS: ProviderDef[] = [
       { keywords: ['jamba', 'model', 'what is', 'what model'], answer: 'Jamba is AI21\'s hybrid architecture model with a 256K context window and native tool/function calling. Nimbus uses it for long-document analysis and structured output tasks.' },
     ],
   },
-  {
-    name: 'Cloudflare Workers AI',
-    env: 'FREE_CLOUDFLARE_API_KEY',
-    url: 'https://dash.cloudflare.com/profile/api-tokens',
-    pitch: 'Qwen 2.5 Coder 32B + Llama 3.3 70B — 10K neurons/day. Completes your stack.',
-    unlockMsg: 'Cloudflare closes the loop. Nine providers. Your stack is complete.',
-    valuePerMonth: 20,
-    accountIdEnv: 'FREE_CLOUDFLARE_ACCOUNT_ID',
-    accountIdLabel: 'Account ID',
-    accountIdHint: 'Find your Account ID at dash.cloudflare.com → click any site → right sidebar shows "Account ID"',
-    tip: 'Click "Create Token", then use the "Workers AI" template — it pre-fills the correct permissions.',
-    faq: [
-      { keywords: ['workers ai', 'permission', 'scope', 'template', 'which'], answer: 'Click "Create Token", then click "Use template" next to "Workers AI". This auto-fills the "Workers AI:Run" permission. Click "Continue to summary" then "Create Token".' },
-      { keywords: ['account id', 'where', 'find', 'how'], answer: 'Go to dash.cloudflare.com, click on any domain in your account (or the overview page), and look at the right sidebar — your Account ID is a 32-character hex string shown there.' },
-      { keywords: ['no domain', 'no website', 'no site', 'need domain'], answer: 'You don\'t need a website or domain. Just sign up for a free Cloudflare account — Workers AI is available to all accounts regardless of whether you have a domain.' },
-    ],
-  },
 ];
 
 // ─── Help Engine ─────────────────────────────────────────────────────────────
@@ -224,7 +207,7 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
   } else {
     console.log(`${bold}${white}Most developers pay $20/month for Cursor Pro and still hit rate limits.${R}`);
     console.log(`The big AI labs are quietly handing out free compute. Ready to get yours?\n`);
-    console.log(`${cyan}Nine providers. One endpoint. Zero monthly bills.${R}`);
+    console.log(`${cyan}Eight providers. One endpoint. Zero monthly bills.${R}`);
     console.log(`${dim}Every provider you add is more runway when one hits its limit.${R}\n`);
   }
   console.log(`${dim}${'─'.repeat(60)}${R}\n`);
@@ -260,11 +243,6 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
     console.log(`  ${yellow}💡 ${p.tip}${R}\n`);
     exec(`${startCmd} ${p.url}`, () => {});
 
-    if (p.name === 'Cloudflare Workers AI') {
-      console.log(`  ${yellow}⚠️  Use the "Workers AI" template when creating the token.${R}`);
-      console.log(`  ${yellow}   It pre-fills the correct permissions automatically.${R}\n`);
-    }
-
     // Key input — prominent, no intermediate prompts
     console.log(`\n  ${cyan}${'─'.repeat(48)}${R}`);
     console.log(`  ${bold}${white}  ↓  PASTE YOUR ${p.name.toUpperCase()} API KEY BELOW  ↓${R}`);
@@ -276,24 +254,67 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
     }
     await updateConfigSafe((cfg) => { cfg.keys[p.env] = key.trim(); });
 
-    // Cloudflare: also needs Account ID
-    if (p.accountIdEnv) {
-      console.log(`\n  ${yellow}${p.accountIdHint}${R}`);
-      const accountId = await rl.question(`  Paste your ${bold}${p.accountIdLabel}${R}: `);
-      if (accountId.trim()) {
-        await updateConfigSafe((cfg) => { cfg.keys[p.accountIdEnv!] = accountId.trim(); });
+    // Real key validation with spinner and retry
+    const spinnerFrames = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+    let currentKey = key.trim();
+    let attempts = 0;
+    const maxAttempts = 3;
+    let validationPassed = false;
+
+    while (attempts < maxAttempts) {
+      let spinnerIdx = 0;
+      const spinner = setInterval(() => {
+        process.stdout.write(`\r  ${cyan}${spinnerFrames[spinnerIdx++ % spinnerFrames.length]} Verifying key...${R} `);
+      }, 80);
+      process.stdout.write(`\n  ${dim}Verifying key...${R}`);
+
+      const result = await validateProviderKey(p.env, currentKey);
+      clearInterval(spinner);
+
+      if (result.ok && result.httpStatus === 429) {
+        process.stdout.write(`\r  ${yellow}⚡ Key valid (rate limited). Saved.${R}                 \n`);
+        validationPassed = true;
+        break;
+      } else if (result.ok) {
+        process.stdout.write(`\r  ${green}✓ Key verified. (${result.latencyMs}ms)${R}                 \n`);
+        validationPassed = true;
+        break;
+      } else if (result.httpStatus === 401 || result.httpStatus === 403) {
+        process.stdout.write(`\r  ${yellow}⚠ Key invalid: ${result.error}${R}                 \n`);
+        attempts++;
+        if (attempts < maxAttempts) {
+          const retry = await rl.question(`  Try again? [y/n]: `);
+          if (retry.trim().toLowerCase() !== 'y') {
+            console.log(`  ${dim}Skipping ${p.name}.${R}`);
+            await updateConfigSafe((cfg) => { delete cfg.keys[p.env]; });
+            break;
+          }
+          const newKey = await rl.question(`  ${bold}❯ ${R}`);
+          if (!newKey.trim()) {
+            console.log(`  ${dim}Skipping ${p.name}.${R}`);
+            await updateConfigSafe((cfg) => { delete cfg.keys[p.env]; });
+            break;
+          }
+          currentKey = newKey.trim();
+          await updateConfigSafe((cfg) => { cfg.keys[p.env] = currentKey; });
+          continue;
+        } else {
+          console.log(`  ${yellow}Max attempts reached. Skipping ${p.name}.${R}`);
+          await updateConfigSafe((cfg) => { delete cfg.keys[p.env]; });
+          break;
+        }
+      } else if (result.error?.includes('Timed out')) {
+        process.stdout.write(`\r  ${yellow}⚠ Couldn't verify (timeout). Key saved — test later with ${bold}bun doctor${R}${yellow}.${R}                 \n`);
+        validationPassed = true;
+        break;
+      } else {
+        process.stdout.write(`\r  ${yellow}⚠ Couldn't verify: ${result.error}. Key saved — test later with ${bold}bun doctor${R}${yellow}.${R}                 \n`);
+        validationPassed = true;
+        break;
       }
     }
 
-    // Unlock celebration — brief animation so it feels earned
-    process.stdout.write(`\n  ${dim}Verifying key`);
-    const spinnerFrames = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
-    for (let s = 0; s < 18; s++) {
-      process.stdout.write(`\r  ${cyan}${spinnerFrames[s % spinnerFrames.length]} Verifying key...${R} `);
-      await new Promise(r => setTimeout(r, 80));
-    }
-    process.stdout.write(`\r  ${green}✓ Key accepted.${R}                 \n`);
-    await new Promise(r => setTimeout(r, 200));
+    if (!validationPassed) continue;
 
     providersAdded++;
     totalValue += p.valuePerMonth;
@@ -302,8 +323,6 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
     console.log(renderTally(totalValue, providersAdded, total));
     console.log(`${dim}${'─'.repeat(60)}${R}\n`);
   }
-
-  rl.close();
 
   // ── Grand finale ──────────────────────────────────────────────────────────
   console.log(`\n${cyan}${'═'.repeat(60)}${R}\n`);
@@ -321,22 +340,23 @@ export async function runSetupWizard(config: RouterConfig, opts: { skipConfigure
 
   console.log(`${cyan}${'═'.repeat(60)}${R}\n`);
 
-  // ── Post-setup onboarding ─────────────────────────────────────────────────
+  // ── IDE Setup ──────────────────────────────────────────────────────────────
   console.log(`${bold}${white}WHAT JUST HAPPENED:${R}`);
   console.log(`  ${green}✓${R} Your API keys are saved to ${dim}~/.free-router/config.json${R}`);
   console.log(`  ${green}✓${R} Nimbus is starting on ${bold}http://localhost:7766${R}\n`);
 
-  console.log(`${bold}${white}YOUR IDE CONFIGURATION:${R}\n`);
-  console.log(`  ${cyan}Base URL${R}   http://localhost:7766/v1`);
-  console.log(`  ${cyan}API Key${R}    ${bold}${localKey}${R}`);
-  console.log(`  ${cyan}Model${R}      ${bold}code${R} ${dim}(or: chat, triage, gpt-4o, claude)${R}\n`);
+  await runIdeSetup(localKey, rl);
 
-  console.log(`${bold}${white}NEXT STEPS:${R}`);
-  console.log(`  1. Verify it's running:  ${cyan}curl http://localhost:7766/health${R}`);
-  console.log(`  2. Connect your IDE:     ${cyan}https://github.com/Jaax-Labs/nimbus-router/tree/main/docs${R}`);
-  console.log(`  3. Background it later:  ${dim}Ctrl+C, then: nohup bun start > nimbus.log 2>&1 &${R}\n`);
+  // ── Auto-start ─────────────────────────────────────────────────────────────
+  await offerAutostart(rl);
 
+  rl.close();
+
+  // ── Summary ────────────────────────────────────────────────────────────────
+  console.log(`${dim}Config saved to ~/.free-router/config.json${R}`);
   console.log(`${dim}To add more providers: bun add${R}`);
+  console.log(`${dim}To reconfigure IDEs: bun setup-ide${R}`);
+  console.log(`${dim}To check health: bun doctor${R}`);
   console.log(`${dim}${'─'.repeat(60)}${R}`);
   console.log(`${dim}Starting server...${R}\n`);
 }

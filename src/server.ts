@@ -351,7 +351,13 @@ async function handleEval(req: Request): Promise<Response> {
 
   const apiKeys = readConfig().keys;
   const { runEval } = await getEvalModule();
-  const report = await runEval(messages, apiKeys, body.options ?? {});
+  const raw = body.options ?? {};
+  const evalOptions = {
+    ...(typeof raw.task === 'string' && ['chat', 'code', 'triage'].includes(raw.task) ? { task: raw.task as 'chat' | 'code' | 'triage' } : {}),
+    ...(typeof raw.noJudge === 'boolean' ? { noJudge: raw.noJudge } : {}),
+    ...(typeof raw.batchSize === 'number' ? { batchSize: raw.batchSize } : {}),
+  };
+  const report = await runEval(messages, apiKeys, evalOptions);
   return Response.json(report, { headers: { 'Content-Type': 'application/json' } });
 }
 
@@ -376,6 +382,8 @@ const startupConfig = readConfig();
 const hasConfigKey = !!startupConfig.keys['ROUTER_AUTH_KEY'];
 const totalKeys = validKeys.size + (hasConfigKey ? 1 : 0);
 console.log(`[nimbus] Listening on http://localhost:${PORT}`);
+const authKeyDisplay = startupConfig.keys['ROUTER_AUTH_KEY'];
+console.log(`[nimbus] Auth Key: ${authKeyDisplay ? authKeyDisplay.slice(0, 10) + '...' : 'none'}`);
 console.log(`[nimbus] Auth: ${totalKeys > 0 ? `${totalKeys} key(s) active` : 'open (set ROUTER_API_KEYS to enable)'}`);
 console.log('[nimbus] POST /v1/chat/completions  OpenAI-compatible (Cursor, Kilo Code)');
 console.log('[nimbus] POST /route                { task, prompt } → { result, latencyMs }');

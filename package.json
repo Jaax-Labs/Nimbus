@@ -12,6 +12,8 @@
     "keygen": "bun scripts/keygen.ts",
     "build": "bun scripts/build.ts",
     "eval": "bun src/eval-cli.ts",
+    "doctor": "bun src/doctor.ts",
+    "setup-ide": "bun src/setup-ide.ts",
     "test": "bun test"
   },
   "engines": {
