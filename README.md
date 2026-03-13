@@ -1,9 +1,14 @@
 # Nimbus ☁️
-**The puffy little router that saves you money.**
+**The puffy little router connects to everything.**
+
+## ⚖️ Legal & ToS Disclaimer
+Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentication, pool keys across users, or provide API access on its own. It is a local routing utility. You are solely responsible for ensuring that your usage complies with the Terms of Service of each respective API provider you configure.
+
 
 [![CI](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaax-Labs/nimbus-router/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
+
 
 <div align="center">
   <img src="assets/mascot.png" alt="Nimbus the Mascot" width="400"/>
@@ -15,11 +20,15 @@
   | **Speculating...** | **Rate Limited...** | **Dead Key...** |
 </div>
 
-Free API tiers from Groq, Cerebras, Mistral, SambaNova, and GitHub Models are incredible resources. But if you try to plug them directly into an IDE like Cursor or Continue.dev, you will constantly hit 429 rate limits, context window errors, and dead keys that shatter your workflow.
+Before you commit to a paid API, you need to know your prompts actually work. But testing across nine providers — each with its own keys, rate limits, and context windows — is overhead that gets in the way of the actual work.
 
-**Nimbus** fixes this. It is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your free API keys, and Nimbus (our puffy little mascot) handles the rest—exposing a single, unified, OpenAI-compatible endpoint that aggressively arbitrates between providers to guarantee you get the fastest possible response—for free, forever.
+Nimbus removes that overhead. It runs locally, aggregates nine providers behind a single endpoint, and tells you exactly which model responded and how fast. Run the same prompt across providers, see what works, and iterate — without the setup friction slowing you down. That way when you're ready to go to production, you already know your prompts hold up.
 
-No centralized proxy. No subscription fees. No global IP bans.
+Nimbus is a lightweight, zero-dependency local proxy that runs on `localhost:7766`. You give it your API keys, and Nimbus handles the rest — exposing a single, unified, OpenAI-compatible endpoint that arbitrates between providers to deliver the fastest available response for testing.
+
+## Primary Use Case
+
+Nimbus fits naturally into the prompt development workflow. Write a prompt, run it through Nimbus, and see how different models handle it. Adjust and rerun as you go. When you feel good about it, put it under some load and see how it holds up. By the time you reach for a production API key, you have a much clearer picture of what actually works — and what doesn't.
 
 <div align="center">
   <img src="demo.gif" alt="Nimbus routing demo" width="700"/>
@@ -45,35 +54,14 @@ Restart your terminal after installing, then continue below.
 
 ---
 
-## 💰 What You're Actually Getting (For Free)
+## 🧠 Under the Hood (Built for Reliability)
+This isn't just a list of API endpoints. Nimbus is engineered for fault tolerance:
 
-Most developers pay $20/month for Cursor Pro and still hit limits. The big AI labs are quietly giving away free compute tiers — Nimbus collects all of them and puts them to work for you.
-
-| Provider | Key Models | Context | Free Tier | Est. Monthly Value |
-|:---|:---|:---:|:---|---:|
-| **Cerebras** | GPT-OSS-120B | 131K | 1M tokens/day | ~$200/mo |
-| **Groq** | Llama 3.3 70B, Kimi K2, Qwen3 | 131K | 1K–14K req/day | ~$150/mo |
-| **Gemini** | 2.5 Flash (1M context!) | 1M | 1,500 req/day | ~$200/mo |
-| **Fireworks** | Kimi K2, DeepSeek V3.2 | 262K | 60 RPM | ~$150/mo |
-| **SambaNova** | DeepSeek V3 + R1-0528 | 131K | 30 RPM | ~$100/mo |
-| **Mistral** | Codestral, devstral | 256K | Free tier | ~$75/mo |
-| **GitHub** | GPT-4.1 | 8K | 150 req/day | ~$50/mo |
-| **AI21** | Jamba 256K | 256K | Free tier | ~$30/mo |
-| | | | **Total** | **~$955/mo** |
-
-Nimbus races all of them against each other on every request and takes whichever responds first.
-
----
-
-## 🧠 Under the Hood (Why it never goes down)
-This isn't just a list of API endpoints. Nimbus is engineered for extreme fault tolerance:
-
-- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If Groq hangs, it fires a fallback to Cerebras while the first request is still pending. You always get the fastest successful response.
+- **Concurrent Speculative Execution**: Uses a jittered `Promise.any()` stagger. If one provider hangs, it fires a fallback to the next while the first request is still pending. Nimbus returns the fastest successful response available.
 - **Micro-Mutex State Management**: When 20 concurrent requests hit a 429 Rate Limit at the exact same millisecond, Nimbus queues the cooldown states safely to disk (`~/.free-router/config.json`) without race conditions.
-- **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output so your code generation never fails.
+- **Auto-Quarantine**: If a provider key dies (401/403), Nimbus instantly quarantines it, routes the prompt to the next provider, and appends a warning to your IDE output to keep your code generation running.
 - **Pre-Flight Context Estimation**: A zero-dependency heuristic tokenizer calculates your prompt size before sending. It won't waste time sending a 100k token codebase to an 8k context model.
-- **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so strict clients like Cursor don't time out or crash. Nimbus buffers the provider response and streams it back to your IDE — a deliberate design choice for stability across providers that don't natively support streaming on free tiers.
-- **Model Aliasing**: Ask for `gpt-4o` or `claude-3.5-sonnet`. Nimbus silently intercepts the request and routes it to an equivalent free model (like DeepSeek V3 or Qwen3).
+- **IDE-Native SSE Streaming**: Fully implements the OpenAI Server-Sent Events (SSE) protocol so compatible clients remain stable. Nimbus buffers the provider response and streams it back to your IDE — a deliberate design choice for stability across all provider configurations.
 - **Session Affinity**: Nimbus tracks which provider is winning for your current coding session (via system prompt fingerprint) and routes subsequent turns to the same provider — preventing quality drops mid-conversation.
 
 ---
@@ -125,7 +113,7 @@ Once Nimbus is running, point your IDE at it:
 
 - **Base URL**: `http://localhost:7766/v1`
 - **API Key**: The `sk-fr-...` key shown at the end of setup
-- **Model**: `code`, `chat`, or `triage` (or leave it as `gpt-4o` — Nimbus aliases it automatically)
+- **Model**: `code`, `chat`, or `triage` (or use any common model name — Nimbus aliases it automatically)
 
 **Step-by-step guides for each IDE:**
 
@@ -180,20 +168,3 @@ Start-Process bun -ArgumentList "start" -WindowStyle Hidden
 ```
 
 ---
-
-## 🧪 Running the Stress Test
-
-Want to see it dodge rate limits in real-time? Fire 20 heavy concurrent requests at the proxy:
-
-```bash
-bun test tests/sse.test.ts
-bun run scripts/stress.ts
-```
-
----
-
-## ⚖️ Legal & ToS Disclaimer
-Nimbus is a **Bring-Your-Own-Key (BYOK)** tool. It does not circumvent authentication, pool keys across users, or provide API access on its own. It is a local routing utility. You are solely responsible for ensuring that your usage complies with the Terms of Service of each respective API provider you configure.
-
----
-Built for the developers who refuse to pay for compute.
